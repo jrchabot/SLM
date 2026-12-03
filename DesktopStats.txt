@@ -1,4 +1,5 @@
 === INFERENCE PROFILE SUMMARY ===
+achieved tok/s: 139.952153
 Step                           |   Calls | Total Time (ms) |  Avg Time (us) |  Avg RSS (KB) | Total dRSS (KB) | Avg dRSS (KB) | Peak RSS (KB)
 -------------------------------+---------+-----------------+----------------+---------------+-----------------+---------------+--------------
 init: read_checkpoint (mmap)   |       1 |           0.040 |          39.72 |        1944.0 |              +4 |         +4.00 |          2528
