@@ -25,15 +25,21 @@
 
 
 // ----------------------------------------------------------------------------
-// Profiling utilities: high-resolution speed and memory measurement + summary
+// Profiling utilities: speed, memory, and LLM generation metrics (summary only)
 
 typedef enum {
-    STEP_READ_CHECKPOINT = 0,
+    STEP_READ_CHECKPOINT,
+    STEP_MEMORY_MAP_WEIGHTS,
     STEP_MALLOC_RUN_STATE,
     STEP_BUILD_TRANSFORMER,
     STEP_BUILD_TOKENIZER,
     STEP_BUILD_SAMPLER,
-    STEP_ENCODE_PROMPT,
+    STEP_GENERATE_OR_CHAT,
+    STEP_ENCODE,
+    STEP_ENCODE_SORT_VOCAB,
+    STEP_ENCODE_UTF8,
+    STEP_ENCODE_BPE_MERGE,
+    STEP_FORWARD,
     STEP_TOKEN_EMBEDDING,
     STEP_ATT_RMSNORM,
     STEP_Q_MATMUL,
@@ -51,39 +57,59 @@ typedef enum {
     STEP_FFN_RESIDUAL,
     STEP_FINAL_RMSNORM,
     STEP_CLASSIFIER_MATMUL,
-    STEP_FORWARD_TOTAL,
     STEP_SAMPLE,
+    STEP_SAMPLE_ARGMAX,
+    STEP_SAMPLE_SOFTMAX,
+    STEP_SAMPLE_MULT,
+    STEP_SAMPLE_TOPP,
     STEP_DECODE,
+    STEP_FREE_SAMPLER,
+    STEP_FREE_TOKENIZER,
+    STEP_FREE_TRANSFORMER,
+    STEP_FREE_RUN_STATE,
     STEP_COUNT
 } StepId;
 
 static const char *STEP_NAMES[STEP_COUNT] = {
-    "init: read_checkpoint (mmap)",
-    "init: malloc_run_state",
-    "init: build_transformer_total",
-    "init: build_tokenizer",
-    "init: build_sampler",
-    "encode_prompt",
-    "forward: token_embedding",
-    "forward: attention_rmsnorm",
-    "forward: q_matmul",
-    "forward: k_matmul",
-    "forward: v_matmul",
-    "forward: rope",
-    "forward: multihead_attention",
-    "forward: att_output_matmul",
-    "forward: att_residual",
-    "forward: ffn_rmsnorm",
-    "forward: ffn_w1_matmul",
-    "forward: ffn_w3_matmul",
-    "forward: ffn_swiglu",
-    "forward: ffn_w2_matmul",
-    "forward: ffn_residual",
-    "forward: final_rmsnorm",
-    "forward: classifier_logits",
-    "forward_total",
-    "sample",
-    "decode"
+    "build_transformer",
+    "  -> read_checkpoint",
+    "    -> memory_map_weights",
+    "  -> malloc_run_state",
+    "build_tokenizer",
+    "build_sampler",
+    "generate / chat",
+    "  -> encode",
+    "    -> sort_vocab",
+    "    -> utf8_tokenize",
+    "    -> bpe_merge",
+    "  -> forward",
+    "    -> token_embedding",
+    "    -> attention_rmsnorm",
+    "    -> q_matmul",
+    "    -> k_matmul",
+    "    -> v_matmul",
+    "    -> rope",
+    "    -> multihead_attention",
+    "    -> att_output_matmul",
+    "    -> att_residual",
+    "    -> ffn_rmsnorm",
+    "    -> ffn_w1_matmul",
+    "    -> ffn_w3_matmul",
+    "    -> ffn_swiglu",
+    "    -> ffn_w2_matmul",
+    "    -> ffn_residual",
+    "    -> final_rmsnorm",
+    "    -> classifier_logits",
+    "  -> sample",
+    "    -> sample_argmax",
+    "    -> sample_softmax",
+    "    -> sample_mult",
+    "    -> sample_topp",
+    "  -> decode",
+    "free_sampler",
+    "free_tokenizer",
+    "free_transformer",
+    "  -> free_run_state"
 };
 
 typedef struct {
@@ -91,70 +117,21 @@ typedef struct {
     double total_us;
     double total_rss_kb;
     long long total_delta_rss_kb;
-    long max_rss_kb;
     long max_peak_rss_kb;
 } StepStats;
+
+typedef struct {
+    int prompt_tokens;
+    int output_tokens;
+    double ttft_us;
+    double decode_us; // time elapsed from first output token to last output token
+    double total_us;  // total generation time (prompt encode through last output token)
+} ModelMetrics;
 
 static FILE *g_profile_fp = NULL;
 static const char *g_profile_path = "profile.log";
 static StepStats g_step_stats[STEP_COUNT];
-
-void profile_log_device_info(FILE *fp) {
-    if (!fp) return;
-#if defined(__CUDACC__)
-    int dev = 0;
-    struct cudaDeviceProp prop;
-    cudaGetDevice(&dev);
-    cudaGetDeviceProperties(&prop, dev);
-    fprintf(fp, "=== DEVICE: GPU (CUDA %d: %s) ===\n", dev, prop.name);
-#elif defined(_OPENMP)
-    fprintf(fp, "=== DEVICE: CPU (OpenMP, %d max threads) ===\n", omp_get_max_threads());
-#else
-    fprintf(fp, "=== DEVICE: CPU (single-threaded) ===\n");
-#endif
-}
-
-void profile_init(const char *log_path) {
-    memset(g_step_stats, 0, sizeof(g_step_stats));
-    if (log_path != NULL && log_path[0] != '\0') {
-        g_profile_path = log_path;
-    }
-    g_profile_fp = fopen(g_profile_path, "w");
-    if (!g_profile_fp) {
-        fprintf(stderr, "Warning: could not open profile log '%s'; profiling disabled.\n", g_profile_path);
-    }
-}
-
-void profile_write_summary(FILE *fp) {
-    if (!fp) return;
-    fprintf(fp, "\n=== INFERENCE PROFILE SUMMARY ===\n");
-    fprintf(fp, "%-30s | %7s | %15s | %14s | %13s | %15s | %13s | %13s\n",
-            "Step", "Calls", "Total Time (ms)", "Avg Time (us)",
-            "Avg RSS (KB)", "Total dRSS (KB)", "Avg dRSS (KB)", "Peak RSS (KB)");
-    fprintf(fp, "-------------------------------+---------+-----------------+----------------+---------------+-----------------+---------------+--------------\n");
-    for (int i = 0; i < STEP_COUNT; i++) {
-        StepStats *s = &g_step_stats[i];
-        if (s->count == 0) continue;
-        double total_ms = s->total_us / 1000.0;
-        double avg_us = s->total_us / (double)s->count;
-        double avg_rss = s->total_rss_kb / (double)s->count;
-        double avg_drss = (double)s->total_delta_rss_kb / (double)s->count;
-        fprintf(fp, "%-30s | %7llu | %15.3f | %14.2f | %13.1f | %+15lld | %+13.2f | %13ld\n",
-                STEP_NAMES[i], s->count, total_ms, avg_us,
-                avg_rss, s->total_delta_rss_kb, avg_drss, s->max_peak_rss_kb);
-    }
-    fprintf(fp, "\n");
-}
-
-void profile_close(void) {
-    if (g_profile_fp) {
-        profile_write_summary(g_profile_fp);
-        profile_log_device_info(g_profile_fp);
-        fclose(g_profile_fp);
-        g_profile_fp = NULL;
-        fprintf(stderr, "Profile log and summary written to %s\n", g_profile_path);
-    }
-}
+static ModelMetrics g_model_metrics;
 
 double time_in_us(void) {
     // High-resolution monotonic clock in microseconds
@@ -237,45 +214,112 @@ StepTimer step_begin(void) {
     return st;
 }
 
-void log_step_metrics(StepId id, const char *step_name, double t_start_us, double t_end_us,
-                      long rss_start_kb, long rss_end_kb, long peak_rss_kb) {
-    double elapsed_us = t_end_us - t_start_us;
-    double elapsed_ms = elapsed_us / 1000.0;
-    long delta_rss_kb = (rss_start_kb >= 0 && rss_end_kb >= 0) ? (rss_end_kb - rss_start_kb) : 0;
+void step_end(StepId id, StepTimer st) {
+    double end_us = time_in_us();
+    long end_rss_kb = get_current_rss_kb();
+    long peak_rss_kb = get_peak_rss_kb();
+    double elapsed_us = end_us - st.start_us;
+    long delta_rss_kb = (st.start_rss_kb >= 0 && end_rss_kb >= 0) ? (end_rss_kb - st.start_rss_kb) : 0;
 
-    // Accumulate per-step aggregate statistics
     if (id >= 0 && id < STEP_COUNT) {
         StepStats *s = &g_step_stats[id];
         s->count++;
         s->total_us += elapsed_us;
-        if (rss_end_kb >= 0) {
-            s->total_rss_kb += (double)rss_end_kb;
-            if (rss_end_kb > s->max_rss_kb) s->max_rss_kb = rss_end_kb;
+        if (end_rss_kb >= 0) {
+            s->total_rss_kb += (double)end_rss_kb;
         }
         s->total_delta_rss_kb += delta_rss_kb;
-        if (peak_rss_kb > s->max_peak_rss_kb) s->max_peak_rss_kb = peak_rss_kb;
+        if (peak_rss_kb > s->max_peak_rss_kb) {
+            s->max_peak_rss_kb = peak_rss_kb;
+        }
+    }
+}
+
+void profile_log_device_info(FILE *fp) {
+    if (!fp) return;
+#if defined(__CUDACC__)
+    int dev = 0;
+    struct cudaDeviceProp prop;
+    cudaGetDevice(&dev);
+    cudaGetDeviceProperties(&prop, dev);
+    fprintf(fp, "=== DEVICE: GPU (CUDA %d: %s) ===\n", dev, prop.name);
+#elif defined(_OPENMP)
+    fprintf(fp, "=== DEVICE: CPU (OpenMP, %d max threads) ===\n", omp_get_max_threads());
+#else
+    fprintf(fp, "=== DEVICE: CPU (single-threaded) ===\n");
+#endif
+}
+
+void profile_write_summary(FILE *fp) {
+    if (!fp) return;
+
+    profile_log_device_info(fp);
+
+    // Model-level latency and throughput metrics
+    fprintf(fp, "\n=== MODEL GENERATION METRICS ===\n");
+    fprintf(fp, "Prompt Tokens                   : %d\n", g_model_metrics.prompt_tokens);
+    fprintf(fp, "Output Tokens                   : %d\n", g_model_metrics.output_tokens);
+    if (g_model_metrics.output_tokens >= 1) {
+        fprintf(fp, "Time To First Token (TTFT)      : %.3f ms\n", g_model_metrics.ttft_us / 1000.0);
+    } else {
+        fprintf(fp, "Time To First Token (TTFT)      : N/A\n");
+    }
+    if (g_model_metrics.output_tokens > 1 && g_model_metrics.decode_us > 0.0) {
+        double tpot_ms = (g_model_metrics.decode_us / 1000.0) / (double)(g_model_metrics.output_tokens - 1);
+        double decode_tok_s = (double)(g_model_metrics.output_tokens - 1) / (g_model_metrics.decode_us / 1e6);
+        fprintf(fp, "Time Per Output Token (TPOT)    : %.3f ms/tok\n", tpot_ms);
+        fprintf(fp, "Decode Throughput (Tokens/Sec)  : %.2f tok/s\n", decode_tok_s);
+    } else {
+        fprintf(fp, "Time Per Output Token (TPOT)    : N/A\n");
+        fprintf(fp, "Decode Throughput (Tokens/Sec)  : N/A\n");
+    }
+    if (g_model_metrics.total_us > 0.0) {
+        int total_tokens = g_model_metrics.prompt_tokens + g_model_metrics.output_tokens;
+        double overall_tok_s = (double)total_tokens / (g_model_metrics.total_us / 1e6);
+        fprintf(fp, "Overall Throughput (Tokens/Sec) : %.2f tok/s (total %.3f ms)\n",
+                overall_tok_s, g_model_metrics.total_us / 1000.0);
     }
 
-    // Write detailed line to the profile log file (never to terminal stdout/stderr)
+    // Per-function and constituent sub-call summary table
+    fprintf(fp, "\n=== FUNCTION & SUB-STEP PROFILE SUMMARY ===\n");
+    fprintf(fp, "%-28s | %7s | %15s | %14s | %13s | %15s | %13s | %13s\n",
+            "Function / Step", "Calls", "Total Time (ms)", "Avg Time (us)",
+            "Avg RSS (KB)", "Total dRSS (KB)", "Avg dRSS (KB)", "Peak RSS (KB)");
+    fprintf(fp, "-----------------------------+---------+-----------------+----------------+---------------+-----------------+---------------+--------------\n");
+    for (int i = 0; i < STEP_COUNT; i++) {
+        StepStats *s = &g_step_stats[i];
+        if (s->count == 0) continue;
+        double total_ms = s->total_us / 1000.0;
+        double avg_us = s->total_us / (double)s->count;
+        double avg_rss = s->total_rss_kb / (double)s->count;
+        double avg_drss = (double)s->total_delta_rss_kb / (double)s->count;
+        fprintf(fp, "%-28s | %7llu | %15.3f | %14.2f | %13.1f | %+15lld | %+13.2f | %13ld\n",
+                STEP_NAMES[i], s->count, total_ms, avg_us,
+                avg_rss, s->total_delta_rss_kb, avg_drss, s->max_peak_rss_kb);
+    }
+    fprintf(fp, "\n");
+}
+
+void profile_init(const char *log_path) {
+    memset(g_step_stats, 0, sizeof(g_step_stats));
+    memset(&g_model_metrics, 0, sizeof(g_model_metrics));
+    if (log_path != NULL && log_path[0] != '\0') {
+        g_profile_path = log_path;
+    }
+    g_profile_fp = fopen(g_profile_path, "w");
+    if (!g_profile_fp) {
+        fprintf(stderr, "Warning: could not open profile log '%s'; profiling disabled.\n", g_profile_path);
+    }
+}
+
+void profile_close(void) {
     if (g_profile_fp) {
-        fprintf(g_profile_fp,
-            "[PROFILE] %-40s | time: %9.3f ms (%10.1f us) | RSS: %8ld KB (delta: %+6ld KB) | Peak RSS: %8ld KB\n",
-            step_name, elapsed_ms, elapsed_us, rss_end_kb, delta_rss_kb, peak_rss_kb);
+        profile_write_summary(g_profile_fp);
+        fclose(g_profile_fp);
+        g_profile_fp = NULL;
+        fprintf(stderr, "Profile summary written to %s\n", g_profile_path);
     }
 }
-
-void step_end(StepId id, StepTimer st, const char *fmt, ...) {
-    double end_us = time_in_us();
-    long end_rss_kb = get_current_rss_kb();
-    long peak_rss_kb = get_peak_rss_kb();
-    char label[128];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(label, sizeof(label), fmt, args);
-    va_end(args);
-    log_step_metrics(id, label, st.start_us, end_us, st.start_rss_kb, end_rss_kb, peak_rss_kb);
-}
-
 
 // ----------------------------------------------------------------------------
 // Transformer model
@@ -422,18 +466,20 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     *data = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, *fd, 0);
     if (*data == MAP_FAILED) { fprintf(stderr, "mmap failed!\n"); exit(EXIT_FAILURE); }
     float* weights_ptr = *data + sizeof(Config)/sizeof(float);
+    StepTimer st = step_begin();
     memory_map_weights(weights, config, weights_ptr, shared_weights);
+    step_end(STEP_MEMORY_MAP_WEIGHTS, st);
 }
 
 void build_transformer(Transformer *t, char* checkpoint_path) {
     // read in the Config and the Weights from the checkpoint
     StepTimer st = step_begin();
     read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->fd, &t->data, &t->file_size);
-    step_end(STEP_READ_CHECKPOINT, st, "init | read_checkpoint (mmap)");
+    step_end(STEP_READ_CHECKPOINT, st);
     // allocate the RunState buffers
     st = step_begin();
     malloc_run_state(&t->state, &t->config);
-    step_end(STEP_MALLOC_RUN_STATE, st, "init | malloc_run_state");
+    step_end(STEP_MALLOC_RUN_STATE, st);
 }
 
 void free_transformer(Transformer* t) {
@@ -441,7 +487,9 @@ void free_transformer(Transformer* t) {
     if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
     if (t->fd != -1) { close(t->fd); }
     // free the RunState buffers
+    StepTimer st = step_begin();
     free_run_state(&t->state);
+    step_end(STEP_FREE_RUN_STATE, st);
 }
 
 // ----------------------------------------------------------------------------
@@ -513,7 +561,7 @@ float* forward(Transformer* transformer, int token, int pos) {
     StepTimer st = step_begin();
     float* content_row = w->token_embedding_table + token * dim;
     memcpy(x, content_row, dim*sizeof(*x));
-    step_end(STEP_TOKEN_EMBEDDING, st, "pos %d | token_embedding", pos);
+    step_end(STEP_TOKEN_EMBEDDING, st);
 
     // forward all the layers
     for(unsigned long long l = 0; l < p->n_layers; l++) {
@@ -521,7 +569,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         // attention rmsnorm
         st = step_begin();
         rmsnorm(s->xb, x, w->rms_att_weight + l*dim, dim);
-        step_end(STEP_ATT_RMSNORM, st, "pos %d | L%llu | attention_rmsnorm", pos, l);
+        step_end(STEP_ATT_RMSNORM, st);
 
         // key and value point to the kv cache
         int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
@@ -531,15 +579,15 @@ float* forward(Transformer* transformer, int token, int pos) {
         // qkv matmuls for this position
         st = step_begin();
         matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
-        step_end(STEP_Q_MATMUL, st, "pos %d | L%llu | q_matmul", pos, l);
+        step_end(STEP_Q_MATMUL, st);
 
         st = step_begin();
         matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
-        step_end(STEP_K_MATMUL, st, "pos %d | L%llu | k_matmul", pos, l);
+        step_end(STEP_K_MATMUL, st);
 
         st = step_begin();
         matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);
-        step_end(STEP_V_MATMUL, st, "pos %d | L%llu | v_matmul", pos, l);
+        step_end(STEP_V_MATMUL, st);
 
         // RoPE relative positional encoding: complex-valued rotate q and k in each head
         st = step_begin();
@@ -558,7 +606,7 @@ float* forward(Transformer* transformer, int token, int pos) {
                 vec[i+1] = v0 * fci + v1 * fcr;
             }
         }
-        step_end(STEP_ROPE, st, "pos %d | L%llu | rope", pos, l);
+        step_end(STEP_ROPE, st);
 
         // multihead attention. iterate over all heads
         st = step_begin();
@@ -600,34 +648,34 @@ float* forward(Transformer* transformer, int token, int pos) {
                 }
             }
         }
-        step_end(STEP_MULTIHEAD_ATT, st, "pos %d | L%llu | multihead_attention", pos, l);
+        step_end(STEP_MULTIHEAD_ATT, st);
 
         // final matmul to get the output of the attention
         st = step_begin();
         matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
-        step_end(STEP_ATT_OUT_MATMUL, st, "pos %d | L%llu | att_output_matmul", pos, l);
+        step_end(STEP_ATT_OUT_MATMUL, st);
 
         // residual connection back into x
         st = step_begin();
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb2[i];
         }
-        step_end(STEP_ATT_RESIDUAL, st, "pos %d | L%llu | att_residual", pos, l);
+        step_end(STEP_ATT_RESIDUAL, st);
 
         // ffn rmsnorm
         st = step_begin();
         rmsnorm(s->xb, x, w->rms_ffn_weight + l*dim, dim);
-        step_end(STEP_FFN_RMSNORM, st, "pos %d | L%llu | ffn_rmsnorm", pos, l);
+        step_end(STEP_FFN_RMSNORM, st);
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
         st = step_begin();
         matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
-        step_end(STEP_FFN_W1_MATMUL, st, "pos %d | L%llu | ffn_w1_matmul", pos, l);
+        step_end(STEP_FFN_W1_MATMUL, st);
 
         st = step_begin();
         matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
-        step_end(STEP_FFN_W3_MATMUL, st, "pos %d | L%llu | ffn_w3_matmul", pos, l);
+        step_end(STEP_FFN_W3_MATMUL, st);
 
         // SwiGLU non-linearity
         st = step_begin();
@@ -639,30 +687,30 @@ float* forward(Transformer* transformer, int token, int pos) {
             val *= s->hb2[i];
             s->hb[i] = val;
         }
-        step_end(STEP_FFN_SWIGLU, st, "pos %d | L%llu | ffn_swiglu", pos, l);
+        step_end(STEP_FFN_SWIGLU, st);
 
         // final matmul to get the output of the ffn
         st = step_begin();
         matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
-        step_end(STEP_FFN_W2_MATMUL, st, "pos %d | L%llu | ffn_w2_matmul", pos, l);
+        step_end(STEP_FFN_W2_MATMUL, st);
 
         // residual connection
         st = step_begin();
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb[i];
         }
-        step_end(STEP_FFN_RESIDUAL, st, "pos %d | L%llu | ffn_residual", pos, l);
+        step_end(STEP_FFN_RESIDUAL, st);
     }
 
     // final rmsnorm
     st = step_begin();
     rmsnorm(x, x, w->rms_final_weight, dim);
-    step_end(STEP_FINAL_RMSNORM, st, "pos %d | final_rmsnorm", pos);
+    step_end(STEP_FINAL_RMSNORM, st);
 
     // classifier into logits
     st = step_begin();
     matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
-    step_end(STEP_CLASSIFIER_MATMUL, st, "pos %d | classifier_logits_matmul", pos);
+    step_end(STEP_CLASSIFIER_MATMUL, st);
     return s->logits;
 }
 
@@ -761,12 +809,14 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
 
     if (t->sorted_vocab == NULL) {
         // lazily malloc and sort the vocabulary
+        StepTimer st_sort = step_begin();
         t->sorted_vocab = malloc(t->vocab_size * sizeof(TokenIndex));
         for (int i = 0; i < t->vocab_size; i++) {
             t->sorted_vocab[i].str = t->vocab[i];
             t->sorted_vocab[i].id = i;
         }
         qsort(t->sorted_vocab, t->vocab_size, sizeof(TokenIndex), compare_tokens);
+        step_end(STEP_ENCODE_SORT_VOCAB, st_sort);
     }
 
     // create a temporary buffer that will store merge candidates of always two consecutive tokens
@@ -798,6 +848,7 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
     // U+10000	U+10FFFF    11110xxx	10xxxxxx	10xxxxxx	10xxxxxx
 
     // process the raw (UTF-8) byte sequence of the input string
+    StepTimer st_utf8 = step_begin();
     for (char *c = text; *c != '\0'; c++) {
 
         // reset buffer if the current byte is ASCII or a leading byte
@@ -837,8 +888,10 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
         }
         str_len = 0; // protect against a sequence of stray UTF8 continuation bytes
     }
+    step_end(STEP_ENCODE_UTF8, st_utf8);
 
     // merge the best consecutive pair each iteration, according the scores in vocab_scores
+    StepTimer st_merge = step_begin();
     while (1) {
         float best_score = -1e10;
         int best_id = -1;
@@ -868,6 +921,7 @@ void encode(Tokenizer* t, char *text, int8_t bos, int8_t eos, int *tokens, int *
         }
         (*n_tokens)--; // token length decreased
     }
+    step_end(STEP_ENCODE_BPE_MERGE, st_merge);
 
     // add optional EOS (=2) token, if desired
     if (eos) tokens[(*n_tokens)++] = 2;
@@ -998,34 +1052,32 @@ int sample(Sampler* sampler, float* logits) {
     int next;
     if (sampler->temperature == 0.0f) {
         // greedy argmax sampling: take the token with the highest probability
+        StepTimer st = step_begin();
         next = sample_argmax(logits, sampler->vocab_size);
+        step_end(STEP_SAMPLE_ARGMAX, st);
     } else {
         // apply the temperature to the logits
         for (int q=0; q<sampler->vocab_size; q++) { logits[q] /= sampler->temperature; }
         // apply softmax to the logits to get the probabilities for next token
+        StepTimer st = step_begin();
         softmax(logits, sampler->vocab_size);
+        step_end(STEP_SAMPLE_SOFTMAX, st);
         // flip a (float) coin (this is our source of entropy for sampling)
         float coin = random_f32(&sampler->rng_state);
         // we sample from this distribution to get the next token
         if (sampler->topp <= 0 || sampler->topp >= 1) {
             // simply sample from the predicted probability distribution
+            st = step_begin();
             next = sample_mult(logits, sampler->vocab_size, coin);
+            step_end(STEP_SAMPLE_MULT, st);
         } else {
             // top-p (nucleus) sampling, clamping the least likely tokens to zero
+            st = step_begin();
             next = sample_topp(logits, sampler->vocab_size, sampler->topp, sampler->probindex, coin);
+            step_end(STEP_SAMPLE_TOPP, st);
         }
     }
     return next;
-}
-
-// ----------------------------------------------------------------------------
-// utilities: time
-
-long time_in_ms() {
-    // return time in milliseconds, for benchmarking the model speed
-    struct timespec time;
-    clock_gettime(CLOCK_REALTIME, &time);
-    return time.tv_sec * 1000 + time.tv_nsec / 1000000;
 }
 
 // ----------------------------------------------------------------------------
@@ -1035,19 +1087,22 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     char *empty_prompt = "";
     if (prompt == NULL) { prompt = empty_prompt; }
 
+    double infer_start_us = time_in_us();
+
     // encode the (string) prompt into tokens sequence
     StepTimer st = step_begin();
     int num_prompt_tokens = 0;
     int* prompt_tokens = (int*)malloc((strlen(prompt)+3) * sizeof(int)); // +3 for '\0', ?BOS, ?EOS
     encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
-    step_end(STEP_ENCODE_PROMPT, st, "generate | encode_prompt");
+    step_end(STEP_ENCODE, st);
     if (num_prompt_tokens < 1) {
         fprintf(stderr, "something is wrong, expected at least 1 prompt token\n");
         exit(EXIT_FAILURE);
     }
 
     // start the main loop
-    long start = 0;  // used to time our code, only initialized after first iteration
+    double first_token_us = 0.0;
+    int output_tokens = 0;
     int next;        // will store the next token in the sequence
     int token = prompt_tokens[0]; // kick off with the first token in the prompt
     int pos = 0;     // position in the sequence
@@ -1056,7 +1111,7 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         // forward the transformer to get logits for the next token
         st = step_begin();
         float* logits = forward(transformer, token, pos);
-        step_end(STEP_FORWARD_TOTAL, st, "generate | pos %d | forward_total", pos);
+        step_end(STEP_FORWARD, st);
 
         // advance the state machine
         if (pos < num_prompt_tokens - 1) {
@@ -1066,7 +1121,11 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
             // otherwise sample the next token from the logits
             st = step_begin();
             next = sample(sampler, logits);
-            step_end(STEP_SAMPLE, st, "generate | pos %d | sample", pos);
+            step_end(STEP_SAMPLE, st);
+            if (output_tokens == 0) {
+                first_token_us = time_in_us();
+            }
+            output_tokens++;
         }
         pos++;
 
@@ -1076,20 +1135,28 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         // print the token as string, decode it with the Tokenizer object
         st = step_begin();
         char* piece = decode(tokenizer, token, next);
-        step_end(STEP_DECODE, st, "generate | pos %d | decode", pos - 1);
+        step_end(STEP_DECODE, st);
         safe_printf(piece); // same as printf("%s", piece), but skips "unsafe" bytes
         fflush(stdout);
         token = next;
-
-        // init the timer here because the first iteration can be slower
-        if (start == 0) { start = time_in_ms(); }
     }
     printf("\n");
 
-    // report achieved tok/s (pos-1 because the timer starts after first iteration)
-    if (pos > 1) {
-        long end = time_in_ms();
-        fprintf(stderr, "achieved tok/s: %f\n", (pos-1) / (double)(end-start)*1000);
+    double infer_end_us = time_in_us();
+    g_model_metrics.prompt_tokens = num_prompt_tokens;
+    g_model_metrics.output_tokens = output_tokens;
+    g_model_metrics.total_us = infer_end_us - infer_start_us;
+    if (output_tokens >= 1) {
+        g_model_metrics.ttft_us = first_token_us - infer_start_us;
+    }
+    if (output_tokens > 1) {
+        g_model_metrics.decode_us = infer_end_us - first_token_us;
+        double tok_s = (double)(output_tokens - 1) / (g_model_metrics.decode_us / 1e6);
+        double tpot_ms = (g_model_metrics.decode_us / 1000.0) / (double)(output_tokens - 1);
+        fprintf(stderr, "achieved tok/s: %.2f | TTFT: %.3f ms | TPOT: %.3f ms/tok\n",
+                tok_s, g_model_metrics.ttft_us / 1000.0, tpot_ms);
+    } else if (output_tokens == 1) {
+        fprintf(stderr, "TTFT: %.3f ms\n", g_model_metrics.ttft_us / 1000.0);
     }
 
     free(prompt_tokens);
@@ -1126,15 +1193,21 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
 
     // start the main loop
     int8_t user_turn = 1; // user starts
-    int next;        // will store the next token in the sequence
-    int token;       // stores the current token to feed into the transformer
-    int prev_token;
-    int pos = 0;     // position in the sequence
+    int next = 0;         // will store the next token in the sequence
+    int token;            // stores the current token to feed into the transformer
+    int pos = 0;          // position in the sequence
+
+    double turn_start_us = 0.0;
+    double first_token_us = 0.0;
+    int turn_output_tokens = 0;
+
     while (pos < steps) {
 
         // when it is the user's turn to contribute tokens to the dialog...
         if (user_turn) {
-            // get the (optional) system prompt at position 0
+            if (turn_output_tokens > 1) {
+                g_model_metrics.decode_us += (time_in_us() - first_token_us);
+            }
             if (pos == 0) {
                 // at position 0, the user can also contribute a system prompt
                 if (cli_system_prompt == NULL) {
@@ -1161,11 +1234,15 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
                 char user_template[] = "[INST] %s [/INST]";
                 sprintf(rendered_prompt, user_template, user_prompt);
             }
-            // encode the rendered prompt into tokens
+            turn_start_us = time_in_us();
+            turn_output_tokens = 0;
+
             StepTimer st_enc = step_begin();
             encode(tokenizer, rendered_prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
-            step_end(STEP_ENCODE_PROMPT, st_enc, "chat | pos %d | encode_prompt", pos);
-            user_idx = 0; // reset the user index
+            step_end(STEP_ENCODE, st_enc);
+            g_model_metrics.prompt_tokens += num_prompt_tokens;
+
+            user_idx = 0;
             user_turn = 0;
             printf("Assistant: ");
         }
@@ -1184,22 +1261,37 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
         // forward the transformer to get logits for the next token
         StepTimer st = step_begin();
         float* logits = forward(transformer, token, pos);
-        step_end(STEP_FORWARD_TOTAL, st, "chat | pos %d | forward_total", pos);
+        step_end(STEP_FORWARD, st);
 
         st = step_begin();
         next = sample(sampler, logits);
-        step_end(STEP_SAMPLE, st, "chat | pos %d | sample", pos);
+        step_end(STEP_SAMPLE, st);
         pos++;
 
         if (user_idx >= num_prompt_tokens && next != 2) {
-            // the Assistant is responding, so print its output
+            if (turn_output_tokens == 0) {
+                first_token_us = time_in_us();
+                if (g_model_metrics.output_tokens == 0) {
+                    g_model_metrics.ttft_us = first_token_us - turn_start_us;
+                }
+            }
+            turn_output_tokens++;
+            g_model_metrics.output_tokens++;
+
             st = step_begin();
             char* piece = decode(tokenizer, token, next);
-            step_end(STEP_DECODE, st, "chat | pos %d | decode", pos - 1);
-            safe_printf(piece); // same as printf("%s", piece), but skips "unsafe" bytes
+            step_end(STEP_DECODE, st);
+            safe_printf(piece);
             fflush(stdout);
         }
         if (next == 2) { printf("\n"); }
+    }
+    double chat_end_us = time_in_us();
+    if (turn_output_tokens > 1) {
+        g_model_metrics.decode_us += (chat_end_us - first_token_us);
+    }
+    if (turn_start_us > 0.0) {
+        g_model_metrics.total_us = chat_end_us - turn_start_us;
     }
     printf("\n");
     free(prompt_tokens);
@@ -1273,39 +1365,50 @@ int main(int argc, char *argv[]) {
     Transformer transformer;
     StepTimer st = step_begin();
     build_transformer(&transformer, checkpoint_path);
-    step_end(STEP_BUILD_TRANSFORMER, st, "init | build_transformer_total");
-    if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len; // override to ~max length
+    step_end(STEP_BUILD_TRANSFORMER, st);
+    if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
 
     // build the Tokenizer via the tokenizer .bin file
     Tokenizer tokenizer;
     st = step_begin();
     build_tokenizer(&tokenizer, tokenizer_path, transformer.config.vocab_size);
-    step_end(STEP_BUILD_TOKENIZER, st, "init | build_tokenizer");
+    step_end(STEP_BUILD_TOKENIZER, st);
 
     // build the Sampler
     Sampler sampler;
     st = step_begin();
     build_sampler(&sampler, transformer.config.vocab_size, temperature, topp, rng_seed);
-    step_end(STEP_BUILD_SAMPLER, st, "init | build_sampler");
+    step_end(STEP_BUILD_SAMPLER, st);
 
     // run!
+    st = step_begin();
     if (strcmp(mode, "generate") == 0) {
         generate(&transformer, &tokenizer, &sampler, prompt, steps);
+        step_end(STEP_GENERATE_OR_CHAT, st);
     } else if (strcmp(mode, "chat") == 0) {
         chat(&transformer, &tokenizer, &sampler, prompt, system_prompt, steps);
+        step_end(STEP_GENERATE_OR_CHAT, st);
     } else {
         fprintf(stderr, "unknown mode: %s\n", mode);
         profile_close();
         error_usage();
     }
 
-    // flush summary table and close profile log
-    profile_close();
-
     // memory and file handles cleanup
+    st = step_begin();
     free_sampler(&sampler);
+    step_end(STEP_FREE_SAMPLER, st);
+
+    st = step_begin();
     free_tokenizer(&tokenizer);
+    step_end(STEP_FREE_TOKENIZER, st);
+
+    st = step_begin();
     free_transformer(&transformer);
+    step_end(STEP_FREE_TRANSFORMER, st);
+
+    // write summary report and close profile log
+    profile_close();
     return 0;
 }
 #endif
