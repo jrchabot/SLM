@@ -1,0 +1,55 @@
+Output:
+Once upon a time, there was a little girl named Lily. She loved to play outside in the sunshine. One day, she saw a big, red ball in the sky. It was the sun! She thought it was so pretty.
+Lily wanted to play with the ball, but it was too high up in the sky. She tried to jump and reach it, but she couldn't. Then, she had an idea. She would use a stick to knock the ball down.
+Lily found a stick and tried to hit the ball. But the stick was too short. She tried again and again
+Command: ./run model.bin -t 0.0 -s 42 -n 128 -i "Once upon a time"
+=== DEVICE: CPU (single-threaded) ===
+
+=== MODEL GENERATION METRICS ===
+Prompt Tokens                   : 5
+Output Tokens                   : 124
+Time To First Token (TTFT)      : 113.390 ms
+Time Per Output Token (TPOT)    : 14.651 ms/tok
+Decode Throughput (Tokens/Sec)  : 68.25 tok/s
+Overall Throughput (Tokens/Sec) : 67.34 tok/s (total 1915.510 ms)
+
+=== FUNCTION & SUB-STEP PROFILE SUMMARY ===
+Function / Step              |   Calls | Total Time (ms) |  Avg Time (us) |  Avg RSS (KB) | Total dRSS (KB) | Avg dRSS (KB) | Peak RSS (KB)
+-----------------------------+---------+-----------------+----------------+---------------+-----------------+---------------+--------------
+build_transformer            |       1 |           0.080 |          79.81 |        1568.0 |              +0 |         +0.00 |          3168
+  -> read_checkpoint         |       1 |           0.000 |           0.28 |        1568.0 |              +0 |         +0.00 |          3168
+    -> memory_map_weights    |       1 |           0.086 |          85.56 |        1744.0 |            +176 |       +176.00 |          3168
+  -> malloc_run_state        |       1 |           0.228 |         227.72 |        1744.0 |            +352 |       +352.00 |          3168
+build_tokenizer              |       1 |           4.298 |        4298.29 |        3120.0 |           +1376 |      +1376.00 |          3168
+build_sampler                |       1 |           0.012 |          12.31 |        3136.0 |             +16 |        +16.00 |          3168
+generate / chat              |       1 |        1915.527 |     1915526.76 |       65120.0 |          +61984 |     +61984.00 |         64640
+  -> encode                  |       1 |          10.555 |       10554.62 |        3648.0 |            +512 |       +512.00 |          3664
+    -> sort_vocab            |       1 |          10.364 |       10364.46 |        3648.0 |            +512 |       +512.00 |          3664
+    -> utf8_tokenize         |       1 |           0.007 |           6.83 |        3648.0 |              +0 |         +0.00 |          3664
+    -> bpe_merge             |       1 |           0.061 |          61.30 |        3648.0 |              +0 |         +0.00 |          3664
+  -> forward                 |     128 |        1889.411 |       14761.03 |       64107.5 |          +61472 |       +480.25 |         64640
+    -> token_embedding       |     128 |           0.127 |           0.99 |       63627.8 |             +64 |         +0.50 |         64128
+    -> attention_rmsnorm     |     768 |           0.680 |           0.89 |       63713.8 |             +64 |         +0.08 |         64640
+    -> q_matmul              |     768 |          54.939 |          71.53 |       63716.2 |           +1856 |         +2.42 |         64640
+    -> k_matmul              |     768 |          55.568 |          72.35 |       63720.0 |           +2928 |         +3.81 |         64640
+    -> v_matmul              |     768 |          55.454 |          72.21 |       63723.8 |           +2864 |         +3.73 |         64640
+    -> rope                  |     768 |           5.337 |           6.95 |       63724.0 |            +192 |         +0.25 |         64640
+    -> multihead_attention   |     768 |          28.496 |          37.10 |       63724.0 |              +0 |         +0.00 |         64640
+    -> att_output_matmul     |     768 |          54.321 |          70.73 |       63726.6 |           +1984 |         +2.58 |         64640
+    -> att_residual          |     768 |           0.227 |           0.30 |       63726.6 |              +0 |         +0.00 |         64640
+    -> ffn_rmsnorm           |     768 |           0.752 |           0.98 |       63726.7 |             +64 |         +0.08 |         64640
+    -> ffn_w1_matmul         |     768 |         144.023 |         187.53 |       63733.3 |           +5120 |         +6.67 |         64640
+    -> ffn_w3_matmul         |     768 |         144.433 |         188.06 |       63740.2 |           +5248 |         +6.83 |         64640
+    -> ffn_swiglu            |     768 |           5.315 |           6.92 |       63740.2 |              +0 |         +0.00 |         64640
+    -> ffn_w2_matmul         |     768 |         147.408 |         191.94 |       63746.9 |           +5184 |         +6.75 |         64640
+    -> ffn_residual          |     768 |           0.328 |           0.43 |       63746.9 |              +0 |         +0.00 |         64640
+    -> final_rmsnorm         |     128 |           0.119 |           0.93 |       63827.0 |              +0 |         +0.00 |         64640
+    -> classifier_logits     |     128 |         993.974 |        7765.43 |       64107.5 |          +35904 |       +280.50 |         64640
+  -> sample                  |     124 |           5.432 |          43.81 |       64132.6 |              +0 |         +0.00 |         64640
+    -> sample_argmax         |     124 |           3.421 |          27.59 |       64132.6 |              +0 |         +0.00 |         64640
+  -> decode                  |     128 |           0.124 |           0.97 |       64107.5 |              +0 |         +0.00 |         64640
+free_sampler                 |       1 |           0.038 |          37.54 |       65104.0 |             -16 |        -16.00 |         64640
+free_tokenizer               |       1 |           0.792 |         791.62 |       64336.0 |            -768 |       -768.00 |         64640
+free_transformer             |       1 |           0.819 |         819.48 |        3024.0 |          -61312 |     -61312.00 |         64640
+  -> free_run_state          |       1 |           0.063 |          62.91 |        3024.0 |           -1920 |      -1920.00 |         64640
+
