@@ -606,26 +606,8 @@ void free_transformer(Transformer* t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float* o, const float* x, const float* weight, int size) {
-#if defined(__ARM_NEON)
-    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
-    int j = 0;
-    for (; j <= size - 8; j += 8) {
-        float32x4_t a = vld1q_f32(x + j), b = vld1q_f32(x + j + 4);
-        s0 = vfmaq_f32(s0, a, a);
-        s1 = vfmaq_f32(s1, b, b);
-    }
-    float ss = vaddvq_f32(vaddq_f32(s0, s1));
-    for (; j < size; j++) { ss += x[j] * x[j]; }
-    ss = ss / size + 1e-5f;
-    ss = 1.0f / sqrtf(ss);
-    j = 0;
-    for (; j <= size - 4; j += 4) {
-        float32x4_t v = vmulq_n_f32(vld1q_f32(x + j), ss);
-        vst1q_f32(o + j, vmulq_f32(vld1q_f32(weight + j), v));
-    }
-    for (; j < size; j++) { o[j] = weight[j] * (ss * x[j]); }
-#else
+/*void rmsnorm(float* o, float* x, float* weight, int size) {
+    // calculate sum of squares
     float ss = 0.0f;
     for (int j = 0; j < size; j++) {
         ss += x[j] * x[j];
@@ -633,44 +615,66 @@ void rmsnorm(float* o, const float* x, const float* weight, int size) {
     ss /= size;
     ss += 1e-5f;
     ss = 1.0f / sqrtf(ss);
+    // normalize and scale
     for (int j = 0; j < size; j++) {
         o[j] = weight[j] * (ss * x[j]);
     }
-#endif
+}
+*/
+void rmsnorm(float* o, const float* x, const float* weight, int size) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+    for (int j = 0; j < size; j += 8) {
+        // sum of squares, 2 accumulators
+        float32x4_t a = vld1q_f32(x + j), b = vld1q_f32(x + j + 4);
+        s0 = vfmaq_f32(s0, a, a);
+        s1 = vfmaq_f32(s1, b, b);
+    }
+    float ss = vaddvq_f32(vaddq_f32(s0, s1)) / size + 1e-5f;
+    ss = 1.0f / __builtin_sqrtf(ss);
+    // = sqrtf
+    for (int j = 0; j < size; j += 4) {
+        // normalize and scale
+        float32x4_t v = vmulq_n_f32(vld1q_f32(x + j), ss);
+        vst1q_f32(o + j, vmulq_f32(vld1q_f32(weight + j), v));
+    }
 }
 
-void softmax(float* x, int size) {
-#if defined(__ARM_NEON)
-    int i = 0;
-    float32x4_t m = vdupq_n_f32(x[0]);
-    for (; i + 4 <= size; i += 4) m = vmaxq_f32(m, vld1q_f32(x + i));
-    float max_val = vmaxvq_f32(m);
-    for (; i < size; i++) if (x[i] > max_val) max_val = x[i];
-    float sum = 0.0f;
-    for (i = 0; i < size; i++) {
-        x[i] = expf(x[i] - max_val);
-        sum += x[i];
-    }
-    float inv = 1.0f / sum;
-    float32x4_t vinv = vdupq_n_f32(inv);
-    for (i = 0; i + 4 <= size; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
-    for (; i < size; i++) x[i] *= inv;
-#else
+/*void softmax(float* x, int size) {
+    // find max value (for numerical stability)
     float max_val = x[0];
     for (int i = 1; i < size; i++) {
         if (x[i] > max_val) {
             max_val = x[i];
         }
     }
+    // exp and sum
     float sum = 0.0f;
     for (int i = 0; i < size; i++) {
         x[i] = expf(x[i] - max_val);
         sum += x[i];
     }
+    // normalize
     for (int i = 0; i < size; i++) {
         x[i] /= sum;
     }
-#endif
+}
+*/
+
+void softmax(float* x, int size) {
+    int i = 0;
+    float32x4_t m = vdupq_n_f32(x[0]);
+    for (; i + 4 <= size; i += 4) m = vmaxq_f32(m, vld1q_f32(x + i));
+    float max_val = vmaxvq_f32(m); // max of the 4 lanes
+    for (; i < size; i++) if (x[i] > max_val) max_val = x[i];//    tail
+    float sum = 0.0f;
+    for (i = 0; i < size; i++) { // no NEON exp instruction: scalar
+        x[i] = __builtin_expf(x[i] - max_val); // = expf
+        sum += x[i];
+    }
+    float inv = 1.0f / sum; // one divide, then multiplies
+    float32x4_t vinv = vdupq_n_f32(inv);
+    for (i = 0; i + 4 <= size; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+    for (; i < size; i++) x[i] *= inv;
 }
 
 void matmul(float* xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
@@ -1456,8 +1460,8 @@ int main(int argc, char *argv[]) {
     StepTimer st = step_begin();
     build_transformer(&transformer, checkpoint_path);
 
-    // Uncomment to dump teacher-forced logits for Q8_0 numerical error testing:
-    /*
+    /*// Uncomment to dump teacher-forced logits for Q8_0 numerical error testing:
+    
     FILE *fp = fopen("logits_q80.bin", "wb");
     FILE *rtf = fopen("reference_tokens.txt", "r");
     if (fp && rtf) {
@@ -1472,7 +1476,6 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Wrote Q8_0 logits for %d tokens to logits_q80.bin\n", pos);
     }
     */
-
     step_end(STEP_BUILD_TRANSFORMER, st);
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
 
