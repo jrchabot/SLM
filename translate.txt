@@ -1,2 +1,2 @@
-./runq eurollmq80.bin -z euro_tokenizer.bin -t 0.0 -n 48 -i "Translate the following source text from Russian into English:\n Привет, мир, какая чудесная погода"
-./run eurollm.bin -z euro_tokenizer.bin -t 0.0 -n 48 -i "Translate the following source text from Russian into English:\n Привет, мир, какая чудесная погода"
+./runq eurollmq80.bin -z euro_tokenizer.bin -t 0.0 -s 42 -n 48 -i "Translate the following source text from Russian into English:\n Привет, мир, какая чудесная погода"
+./run eurollm.bin -z euro_tokenizer.bin -t 0.0 -s 42 -n 48 -i "Translate the following source text from Russian into English:\n Привет, мир, какая чудесная погода"

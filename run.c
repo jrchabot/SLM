@@ -22,7 +22,9 @@
 #ifdef _OPENMP
     #include <omp.h>
 #endif
-
+#if defined(__ARM_NEON)
+    #include <arm_neon.h>
+#endif
 
 // ----------------------------------------------------------------------------
 // Profiling utilities: speed, memory, and LLM generation metrics (summary only)
@@ -495,7 +497,7 @@ void free_transformer(Transformer* t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float* o, float* x, float* weight, int size) {
+/*void rmsnorm(float* o, float* x, float* weight, int size) {
     // calculate sum of squares
     float ss = 0.0f;
     for (int j = 0; j < size; j++) {
@@ -509,8 +511,26 @@ void rmsnorm(float* o, float* x, float* weight, int size) {
         o[j] = weight[j] * (ss * x[j]);
     }
 }
+*/
+void rmsnorm(float* o, const float* x, const float* weight, int size) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+    for (int j = 0; j < size; j += 8) {
+        // sum of squares, 2 accumulators
+        float32x4_t a = vld1q_f32(x + j), b = vld1q_f32(x + j + 4);
+        s0 = vfmaq_f32(s0, a, a);
+        s1 = vfmaq_f32(s1, b, b);
+    }
+    float ss = vaddvq_f32(vaddq_f32(s0, s1)) / size + 1e-5f;
+    ss = 1.0f / __builtin_sqrtf(ss);
+    // = sqrtf
+    for (int j = 0; j < size; j += 4) {
+        // normalize and scale
+        float32x4_t v = vmulq_n_f32(vld1q_f32(x + j), ss);
+        vst1q_f32(o + j, vmulq_f32(vld1q_f32(weight + j), v));
+    }
+}
 
-void softmax(float* x, int size) {
+/*void softmax(float* x, int size) {
     // find max value (for numerical stability)
     float max_val = x[0];
     for (int i = 1; i < size; i++) {
@@ -529,9 +549,44 @@ void softmax(float* x, int size) {
         x[i] /= sum;
     }
 }
+*/
+
+void softmax(float* x, int size) {
+    int i = 0;
+    float32x4_t m = vdupq_n_f32(x[0]);
+    for (; i + 4 <= size; i += 4) m = vmaxq_f32(m, vld1q_f32(x + i));
+    float max_val = vmaxvq_f32(m); // max of the 4 lanes
+    for (; i < size; i++) if (x[i] > max_val) max_val = x[i];//    tail
+    float sum = 0.0f;
+    for (i = 0; i < size; i++) { // no NEON exp instruction: scalar
+        x[i] = __builtin_expf(x[i] - max_val); // = expf
+        sum += x[i];
+    }
+    float inv = 1.0f / sum; // one divide, then multiplies
+    float32x4_t vinv = vdupq_n_f32(inv);
+    for (i = 0; i + 4 <= size; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+    for (; i < size; i++) x[i] *= inv;
+}
 
 
-void matmul(float* xout, float* x, float* w, int n, int d) {
+
+void matmul(float* xout, float* x, float* w, int n,int d) {
+    for (int i = 0; i < d; i++) {
+        const float* row = w + (long)i * n;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+        for (int j = 0; j < n; j += 16) {
+        // 4 vectors = 16   floats per step
+            a0 = vfmaq_f32(a0, vld1q_f32(row + j),vld1q_f32(x + j));
+            a1 = vfmaq_f32(a1, vld1q_f32(row + j + 4), vld1q_f32(x + j + 4));
+            a2 = vfmaq_f32(a2, vld1q_f32(row + j + 8), vld1q_f32(x + j + 8));
+            a3 = vfmaq_f32(a3, vld1q_f32(row + j + 12), vld1q_f32(x + j + 12));
+        }
+        // add the 4 accumulators, then the 4 lanes
+        xout[i] = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        }
+}
+
+/*void matmul(float* xout, float* x, float* w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
     // by far the most amount of time is spent inside this little function
     int i;
@@ -544,7 +599,7 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
         xout[i] = val;
     }
 }
-
+*/
 float* forward(Transformer* transformer, int token, int pos) {
 
     // a few convenience variables
@@ -1085,7 +1140,6 @@ int sample(Sampler* sampler, float* logits) {
 // generation loop
 
 void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *prompt, int steps) {
-    FILE *fp = fopen("logits.bin", "wb");
     char *empty_prompt = "";
     if (prompt == NULL) { prompt = empty_prompt; }
 
@@ -1111,12 +1165,10 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int pos = 0;     // position in the sequence
     while (pos < steps) {
         token_store[pos] = token;
-        //printf("%d",token);
         // forward the transformer to get logits for the next token
         st = step_begin();
         float* logits = forward(transformer, token, pos);
         step_end(STEP_FORWARD, st);
-        fwrite(logits, sizeof(float), transformer->config.vocab_size, fp);
         
         // advance the state machine
         if (pos < num_prompt_tokens - 1) {
@@ -1145,7 +1197,6 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         fflush(stdout);
         token = next;
     }
-    fclose(fp);
     printf("\n");
 
     double infer_end_us = time_in_us();
@@ -1333,7 +1384,7 @@ void error_usage() {
 }
 
 int main(int argc, char *argv[]) {
-
+	
     // default parameters
     char *checkpoint_path = NULL;  // e.g. out/model.bin
     char *tokenizer_path = "tokenizer.bin";
@@ -1379,6 +1430,22 @@ int main(int argc, char *argv[]) {
     Transformer transformer;
     StepTimer st = step_begin();
     build_transformer(&transformer, checkpoint_path);
+	
+	
+	/*//getting logit.bins for euro comparison
+	FILE *fp = fopen("logits_euro_fp32.bin", "wb");
+	FILE *rtf = fopen("reference_tokens_euro.txt", "r");
+	int token, pos =0;
+	
+	while (fscanf(rtf, "%d", &token) == 1){
+		float *logits = forward(&transformer, token, pos);
+		fwrite(logits, sizeof(float), transformer.config.vocab_size, fp);
+		pos++;
+	}
+	fclose(fp);
+	fclose(rtf);
+	*/
+	
     step_end(STEP_BUILD_TRANSFORMER, st);
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
 
