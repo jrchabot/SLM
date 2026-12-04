@@ -24,11 +24,9 @@
 #ifdef _OPENMP
     #include <omp.h>
 #endif
-
-// ----------------------------------------------------------------------------
-// Compile-time feature flags:
-//   -DENABLE_PROFILING      Enable speed/memory profiling to profile_q80.log (or -l <path>)
-//   -DENABLE_LOGITS_DUMP    Enable raw FP32 logits_q80.bin dumping (normal or teacher-forced via -r)
+#if defined(__ARM_NEON)
+    #include <arm_neon.h>
+#endif
 
 // ----------------------------------------------------------------------------
 // Globals
@@ -36,23 +34,6 @@ int GS = 0; // group size global for quantization of the weights
 
 // ----------------------------------------------------------------------------
 // Profiling utilities: speed, memory, and LLM generation metrics (summary only)
-
-double time_in_us(void) {
-    // High-resolution monotonic clock in microseconds
-#if defined _WIN32
-    static LARGE_INTEGER freq = {0};
-    LARGE_INTEGER counter;
-    if (freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&freq);
-    }
-    QueryPerformanceCounter(&counter);
-    return (double)counter.QuadPart * 1e6 / (double)freq.QuadPart;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
-#endif
-}
 
 typedef enum {
     STEP_BUILD_TRANSFORMER = 0,
@@ -98,13 +79,6 @@ typedef enum {
     STEP_FREE_RUN_STATE,
     STEP_COUNT
 } StepId;
-
-typedef struct {
-    double start_us;
-    long start_rss_kb;
-} StepTimer;
-
-#ifdef ENABLE_PROFILING
 
 static const char *STEP_NAMES[STEP_COUNT] = {
     "build_transformer",
@@ -171,6 +145,23 @@ static const char *g_profile_path = "profile_q80.log";
 static StepStats g_step_stats[STEP_COUNT];
 static ModelMetrics g_model_metrics;
 
+double time_in_us(void) {
+    // High-resolution monotonic clock in microseconds
+#if defined _WIN32
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER counter;
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart * 1e6 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+#endif
+}
+
 long get_current_rss_kb(void) {
     // Returns the process's current Resident Set Size (RSS) in KiB, or -1 on error
 #if defined _WIN32
@@ -223,14 +214,19 @@ long get_peak_rss_kb(void) {
 #endif
 }
 
-static inline StepTimer step_begin(void) {
+typedef struct {
+    double start_us;
+    long start_rss_kb;
+} StepTimer;
+
+StepTimer step_begin(void) {
     StepTimer st;
     st.start_rss_kb = get_current_rss_kb();
     st.start_us = time_in_us(); // start timer after RSS query to exclude /proc overhead
     return st;
 }
 
-static inline void step_end(StepId id, StepTimer st) {
+void step_end(StepId id, StepTimer st) {
     double end_us = time_in_us();
     long end_rss_kb = get_current_rss_kb();
     long peak_rss_kb = get_peak_rss_kb();
@@ -264,7 +260,13 @@ void profile_log_device_info(FILE *fp) {
 #else
     fprintf(fp, "=== DEVICE: CPU (single-threaded) ===\n");
 #endif
-    fprintf(fp, "=== RUNTIME: runq.c (Q8_0 int8, group_size=%d) ===\n", GS);
+#if defined(__ARM_FEATURE_DOTPROD)
+    fprintf(fp, "=== RUNTIME: runq.c (Q8_0 int8, group_size=%d, ARM NEON dotprod) ===\n", GS);
+#elif defined(__ARM_NEON)
+    fprintf(fp, "=== RUNTIME: runq.c (Q8_0 int8, group_size=%d, ARM NEON) ===\n", GS);
+#else
+    fprintf(fp, "=== RUNTIME: runq.c (Q8_0 int8, group_size=%d, scalar) ===\n", GS);
+#endif
 }
 
 void profile_write_summary(FILE *fp) {
@@ -338,16 +340,6 @@ void profile_close(void) {
     }
 }
 
-#else
-
-// Zero-overhead stubs when ENABLE_PROFILING is not defined
-static inline StepTimer step_begin(void) { StepTimer st = {0.0, 0}; return st; }
-static inline void step_end(StepId id, StepTimer st) { (void)id; (void)st; }
-static inline void profile_init(const char *log_path) { (void)log_path; }
-static inline void profile_close(void) {}
-
-#endif // ENABLE_PROFILING
-
 // ----------------------------------------------------------------------------
 // Transformer model
 
@@ -362,8 +354,8 @@ typedef struct {
 } Config;
 
 typedef struct {
-    int8_t* q;    // quantized values
-    float* s; // scaling factors
+    int8_t* q; // quantized values
+    float* s;  // scaling factors
 } QuantizedTensor;
 
 typedef struct {
@@ -505,7 +497,7 @@ QuantizedTensor *init_quantized_tensors(void **ptr, int n, int size_each) {
     void *p = *ptr;
     QuantizedTensor *res = malloc(n * sizeof(QuantizedTensor));
     for(int i=0; i<n; i++) {
-        /* map quantized int8 values*/
+        /* map quantized int8 values */
         res[i].q = (int8_t*)p;
         p = (int8_t*)p + size_each;
         /* map scale factors */
@@ -519,7 +511,7 @@ QuantizedTensor *init_quantized_tensors(void **ptr, int n, int size_each) {
 void memory_map_weights(TransformerWeights *w, Config* p, void* ptr, uint8_t shared_classifier) {
     int head_size = p->dim / p->n_heads;
     // first are the parameters that are kept in fp32 (the rmsnorm (1D) weights)
-    float* fptr = (float*) ptr; // cast our pointer to float*
+    float* fptr = (float*) ptr;
     w->rms_att_weight = fptr;
     fptr += p->n_layers * p->dim;
     w->rms_ffn_weight = fptr;
@@ -528,7 +520,7 @@ void memory_map_weights(TransformerWeights *w, Config* p, void* ptr, uint8_t sha
     fptr += p->dim;
 
     // now read all the quantized weights
-    ptr = (void*)fptr; // now cast the pointer back to void*
+    ptr = (void*)fptr;
     w->q_tokens = init_quantized_tensors(&ptr, 1, p->vocab_size * p->dim);
     // dequantize token embedding table
     StepTimer st = step_begin();
@@ -564,39 +556,36 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     // read in the Config
     if (fread(config, sizeof(Config), 1, file) != 1) { exit(EXIT_FAILURE); }
     // read in flags
-    uint8_t shared_classifier; // a byte to indicate if the classifier is shared
+    uint8_t shared_classifier;
     if (fread(&shared_classifier, sizeof(uint8_t), 1, file) != 1) { exit(EXIT_FAILURE); }
-    int group_size; // the group size used in quantization
+    int group_size;
     if (fread(&group_size, sizeof(int), 1, file) != 1) { exit(EXIT_FAILURE); }
-    GS = group_size; // set as global, as it will be used in many places
+    GS = group_size;
     // figure out the file size
-    fseek(file, 0, SEEK_END); // move file pointer to end of file
-    *file_size = ftell(file); // get the file size, in bytes
+    fseek(file, 0, SEEK_END);
+    *file_size = ftell(file);
     fclose(file);
     // memory map the Transformer weights into the data pointer
-    *fd = open(checkpoint, O_RDONLY); // open in read only mode
+    *fd = open(checkpoint, O_RDONLY);
     if (*fd == -1) { fprintf(stderr, "open failed!\n"); exit(EXIT_FAILURE); }
     *data = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, *fd, 0);
     if (*data == MAP_FAILED) { fprintf(stderr, "mmap failed!\n"); exit(EXIT_FAILURE); }
-    void* weights_ptr = ((char*)*data) + header_size; // skip header bytes. char is 1 byte
+    void* weights_ptr = ((char*)*data) + header_size;
     StepTimer st = step_begin();
     memory_map_weights(weights, config, weights_ptr, shared_classifier);
     step_end(STEP_MEMORY_MAP_WEIGHTS, st);
 }
 
 void build_transformer(Transformer *t, char* checkpoint_path) {
-    // read in the Config and the Weights from the checkpoint
     StepTimer st = step_begin();
     read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->fd, &t->data, &t->file_size);
     step_end(STEP_READ_CHECKPOINT, st);
-    // allocate the RunState buffers
     st = step_begin();
     malloc_run_state(&t->state, &t->config);
     step_end(STEP_MALLOC_RUN_STATE, st);
 }
 
 void free_transformer(Transformer* t) {
-    // free QuantizedTensors
     free(t->weights.q_tokens);
     free(t->weights.token_embedding_table);
     free(t->weights.wq);
@@ -606,11 +595,9 @@ void free_transformer(Transformer* t) {
     free(t->weights.w1);
     free(t->weights.w2);
     free(t->weights.w3);
-    if(t->weights.wcls != t->weights.q_tokens) { free(t->weights.wcls); }
-    // close the memory mapping
+    if (t->weights.wcls != t->weights.q_tokens) { free(t->weights.wcls); }
     if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
     if (t->fd != -1) { close(t->fd); }
-    // free the RunState buffers
     StepTimer st = step_begin();
     free_run_state(&t->state);
     step_end(STEP_FREE_RUN_STATE, st);
@@ -619,8 +606,26 @@ void free_transformer(Transformer* t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float* o, float* x, float* weight, int size) {
-    // calculate sum of squares
+void rmsnorm(float* o, const float* x, const float* weight, int size) {
+#if defined(__ARM_NEON)
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+    int j = 0;
+    for (; j <= size - 8; j += 8) {
+        float32x4_t a = vld1q_f32(x + j), b = vld1q_f32(x + j + 4);
+        s0 = vfmaq_f32(s0, a, a);
+        s1 = vfmaq_f32(s1, b, b);
+    }
+    float ss = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; j < size; j++) { ss += x[j] * x[j]; }
+    ss = ss / size + 1e-5f;
+    ss = 1.0f / sqrtf(ss);
+    j = 0;
+    for (; j <= size - 4; j += 4) {
+        float32x4_t v = vmulq_n_f32(vld1q_f32(x + j), ss);
+        vst1q_f32(o + j, vmulq_f32(vld1q_f32(weight + j), v));
+    }
+    for (; j < size; j++) { o[j] = weight[j] * (ss * x[j]); }
+#else
     float ss = 0.0f;
     for (int j = 0; j < size; j++) {
         ss += x[j] * x[j];
@@ -628,53 +633,90 @@ void rmsnorm(float* o, float* x, float* weight, int size) {
     ss /= size;
     ss += 1e-5f;
     ss = 1.0f / sqrtf(ss);
-    // normalize and scale
     for (int j = 0; j < size; j++) {
         o[j] = weight[j] * (ss * x[j]);
     }
+#endif
 }
 
 void softmax(float* x, int size) {
-    // find max value (for numerical stability)
+#if defined(__ARM_NEON)
+    int i = 0;
+    float32x4_t m = vdupq_n_f32(x[0]);
+    for (; i + 4 <= size; i += 4) m = vmaxq_f32(m, vld1q_f32(x + i));
+    float max_val = vmaxvq_f32(m);
+    for (; i < size; i++) if (x[i] > max_val) max_val = x[i];
+    float sum = 0.0f;
+    for (i = 0; i < size; i++) {
+        x[i] = expf(x[i] - max_val);
+        sum += x[i];
+    }
+    float inv = 1.0f / sum;
+    float32x4_t vinv = vdupq_n_f32(inv);
+    for (i = 0; i + 4 <= size; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+    for (; i < size; i++) x[i] *= inv;
+#else
     float max_val = x[0];
     for (int i = 1; i < size; i++) {
         if (x[i] > max_val) {
             max_val = x[i];
         }
     }
-    // exp and sum
     float sum = 0.0f;
     for (int i = 0; i < size; i++) {
         x[i] = expf(x[i] - max_val);
         sum += x[i];
     }
-    // normalize
     for (int i = 0; i < size; i++) {
         x[i] /= sum;
     }
+#endif
 }
 
 void matmul(float* xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
-    // by far the most amount of time is spent inside this little function
-    // inputs to this function are both quantized
-
+    // inputs to this function are both int8 quantized in groups of GS
     int i;
     #pragma omp parallel for private(i)
     for (i = 0; i < d; i++) {
-
         float val = 0.0f;
-        int32_t ival = 0;
         int in = i * n;
 
-        // do the matmul in groups of GS
-        int j;
-        for (j = 0; j <= n - GS; j += GS) {
+        for (int j = 0; j <= n - GS; j += GS) {
+            int32_t ival = 0;
+#if defined(__ARM_FEATURE_DOTPROD)
+            int32x4_t acc = vdupq_n_s32(0);
+            int k = 0;
+            for (; k <= GS - 16; k += 16) {
+                int8x16_t vx = vld1q_s8(x->q + j + k);
+                int8x16_t vw = vld1q_s8(w->q + in + j + k);
+                acc = vdotq_s32(acc, vx, vw);
+            }
+            ival = vaddvq_s32(acc);
+            for (; k < GS; k++) {
+                ival += ((int32_t) x->q[j + k]) * ((int32_t) w->q[in + j + k]);
+            }
+#elif defined(__ARM_NEON)
+            int32x4_t acc = vdupq_n_s32(0);
+            int k = 0;
+            for (; k <= GS - 16; k += 16) {
+                int8x16_t vx = vld1q_s8(x->q + j + k);
+                int8x16_t vw = vld1q_s8(w->q + in + j + k);
+                int16x8_t p0 = vmull_s8(vget_low_s8(vx), vget_low_s8(vw));
+                int16x8_t p1 = vmull_s8(vget_high_s8(vx), vget_high_s8(vw));
+                acc = vpadalq_s16(acc, p0);
+                acc = vpadalq_s16(acc, p1);
+            }
+            ival = vaddvq_s32(acc);
+            for (; k < GS; k++) {
+                ival += ((int32_t) x->q[j + k]) * ((int32_t) w->q[in + j + k]);
+            }
+#else
             for (int k = 0; k < GS; k++) {
                 ival += ((int32_t) x->q[j + k]) * ((int32_t) w->q[in + j + k]);
             }
+#endif
             val += ((float) ival) * w->s[(in + j) / GS] * x->s[j / GS];
-            ival = 0;
         }
 
         xout[i] = val;
@@ -700,7 +742,7 @@ float* forward(Transformer* transformer, int token, int pos) {
     step_end(STEP_TOKEN_EMBEDDING, st);
 
     // forward all the layers
-    for(int l = 0; l < p->n_layers; l++) {
+    for (int l = 0; l < p->n_layers; l++) {
 
         // attention rmsnorm
         st = step_begin();
@@ -734,7 +776,7 @@ float* forward(Transformer* transformer, int token, int pos) {
             float fci = sinf(val);
             int rotn = i < kv_dim ? 2 : 1; // how many vectors? 2 = q & k, 1 = q only
             for (int v = 0; v < rotn; v++) {
-                float* vec = v == 0 ? s->q : s->k; // the vector to rotate (query or key)
+                float* vec = v == 0 ? s->q : s->k;
                 float v0 = vec[i];
                 float v1 = vec[i+1];
                 vec[i]   = v0 * fcr - v1 * fci;
@@ -744,7 +786,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         step_end(STEP_ROPE, st);
 
         // save key,value at this time step (pos) to our kv cache
-        int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
+        int loff = l * p->seq_len * kv_dim;
         float* key_cache_row = s->key_cache + loff + pos * kv_dim;
         float* value_cache_row = s->value_cache + loff + pos * kv_dim;
         memcpy(key_cache_row, s->k, kv_dim * sizeof(*key_cache_row));
@@ -755,36 +797,25 @@ float* forward(Transformer* transformer, int token, int pos) {
         int h;
         #pragma omp parallel for private(h)
         for (h = 0; h < p->n_heads; h++) {
-            // get the query vector for this head
             float* q = s->q + h * head_size;
-            // attention scores for this head
             float* att = s->att + h * p->seq_len;
-            // iterate over all timesteps, including the current one
             for (int t = 0; t <= pos; t++) {
-                // get the key vector for this head and at this timestep
                 float* k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                // calculate the attention score as the dot product of q and k
                 float score = 0.0f;
                 for (int i = 0; i < head_size; i++) {
                     score += q[i] * k[i];
                 }
                 score /= sqrtf(head_size);
-                // save the score to the attention buffer
                 att[t] = score;
             }
 
-            // softmax the scores to get attention weights, from 0..pos inclusively
             softmax(att, pos + 1);
 
-            // weighted sum of the values, store back into xb
             float* xb = s->xb + h * head_size;
             memset(xb, 0, head_size * sizeof(float));
             for (int t = 0; t <= pos; t++) {
-                // get the value vector for this head and at this timestep
                 float* v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                // get the attention weight for this timestep
                 float a = att[t];
-                // accumulate the weighted value into xb
                 for (int i = 0; i < head_size; i++) {
                     xb[i] += a * v[i];
                 }
@@ -814,7 +845,6 @@ float* forward(Transformer* transformer, int token, int pos) {
         step_end(STEP_FFN_RMSNORM, st);
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
-        // first calculate self.w1(x) and self.w3(x)
         st = step_begin();
         quantize(&s->xq, s->xb, dim);
         step_end(STEP_QUANTIZE, st);
@@ -831,9 +861,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         st = step_begin();
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
-            // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
             val *= (1.0f / (1.0f + expf(-val)));
-            // elementwise multiply with w3(x)
             val *= s->hb2[i];
             s->hb[i] = val;
         }
@@ -1161,44 +1189,11 @@ int sample(Sampler* sampler, float* logits) {
 }
 
 // ----------------------------------------------------------------------------
-// Teacher-forced logits replay (used when ENABLE_LOGITS_DUMP is active + -r)
-
-#ifdef ENABLE_LOGITS_DUMP
-void dump_logits_from_tokens(Transformer *transformer, const char *tokens_path, const char *logits_out_path) {
-    FILE *rtf = fopen(tokens_path, "r");
-    if (!rtf) { fprintf(stderr, "Couldn't open reference tokens file %s\n", tokens_path); exit(EXIT_FAILURE); }
-    FILE *lfp = fopen(logits_out_path, "wb");
-    if (!lfp) { fprintf(stderr, "Couldn't open logits output file %s\n", logits_out_path); exit(EXIT_FAILURE); }
-
-    int token, pos = 0;
-    while (fscanf(rtf, "%d", &token) == 1) {
-        if (pos >= transformer->config.seq_len) break;
-        float *logits = forward(transformer, token, pos);
-        fwrite(logits, sizeof(float), transformer->config.vocab_size, lfp);
-        pos++;
-    }
-    fclose(lfp);
-    fclose(rtf);
-    fprintf(stderr, "Teacher-forced logits written to %s (%d tokens, %d floats/token)\n",
-            logits_out_path, pos, transformer->config.vocab_size);
-}
-#endif
-
-// ----------------------------------------------------------------------------
 // generation loop
 
-void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
-              char *prompt, int steps, const char *logits_out_path) {
+void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *prompt, int steps) {
     char *empty_prompt = "";
     if (prompt == NULL) { prompt = empty_prompt; }
-    (void)logits_out_path;
-
-#ifdef ENABLE_LOGITS_DUMP
-    FILE *logits_fp = fopen(logits_out_path, "wb");
-    if (!logits_fp) { fprintf(stderr, "Couldn't open logits output file %s\n", logits_out_path); exit(EXIT_FAILURE); }
-    int *token_store = (int*)malloc(steps * sizeof(int));
-    int n_logged = 0;
-#endif
 
     double infer_start_us = time_in_us();
 
@@ -1218,18 +1213,14 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
     int output_tokens = 0;
     int next;
     int token = prompt_tokens[0];
+    int* token_store = (int*)malloc(steps * sizeof(int));
     int pos = 0;
     while (pos < steps) {
-#ifdef ENABLE_LOGITS_DUMP
-        token_store[n_logged++] = token;
-#endif
+        token_store[pos] = token;
         // forward the transformer to get logits for the next token
         st = step_begin();
         float* logits = forward(transformer, token, pos);
         step_end(STEP_FORWARD, st);
-#ifdef ENABLE_LOGITS_DUMP
-        fwrite(logits, sizeof(float), transformer->config.vocab_size, logits_fp);
-#endif
 
         // advance the state machine
         if (pos < num_prompt_tokens - 1) {
@@ -1259,7 +1250,6 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
     printf("\n");
 
     double infer_end_us = time_in_us();
-#ifdef ENABLE_PROFILING
     g_model_metrics.prompt_tokens = num_prompt_tokens;
     g_model_metrics.output_tokens = output_tokens;
     g_model_metrics.total_us = infer_end_us - infer_start_us;
@@ -1268,32 +1258,21 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
     }
     if (output_tokens > 1) {
         g_model_metrics.decode_us = infer_end_us - first_token_us;
-    }
-#endif
-    if (output_tokens > 1) {
-        double decode_us = infer_end_us - first_token_us;
-        double tok_s = (double)(output_tokens - 1) / (decode_us / 1e6);
-        double tpot_ms = (decode_us / 1000.0) / (double)(output_tokens - 1);
+        double tok_s = (double)(output_tokens - 1) / (g_model_metrics.decode_us / 1e6);
+        double tpot_ms = (g_model_metrics.decode_us / 1000.0) / (double)(output_tokens - 1);
         fprintf(stderr, "achieved tok/s: %.2f | TTFT: %.3f ms | TPOT: %.3f ms/tok\n",
-                tok_s, (first_token_us - infer_start_us) / 1000.0, tpot_ms);
+                tok_s, g_model_metrics.ttft_us / 1000.0, tpot_ms);
     } else if (output_tokens == 1) {
-        fprintf(stderr, "TTFT: %.3f ms\n", (first_token_us - infer_start_us) / 1000.0);
+        fprintf(stderr, "TTFT: %.3f ms\n", g_model_metrics.ttft_us / 1000.0);
     }
-
-#ifdef ENABLE_LOGITS_DUMP
-    fclose(logits_fp);
-    FILE *tfp = fopen("reference_tokens.txt", "w");
-    if (tfp) {
-        for (int i = 0; i < n_logged; i++) {
-            fprintf(tfp, "%d%s", token_store[i], (i + 1 < n_logged) ? " " : "\n");
+    if (g_profile_fp) {
+        fprintf(g_profile_fp, "=== GENERATED TOKEN IDS (%d) ===\n", pos);
+        for (int i = 0; i < pos; i++) {
+            fprintf(g_profile_fp, "%d%s", token_store[i], (i + 1 < pos) ? " " : "\n");
         }
-        fclose(tfp);
+        fprintf(g_profile_fp, "\n");
     }
-    fprintf(stderr, "Logits written to %s (%d tokens) and token IDs written to reference_tokens.txt\n",
-            logits_out_path, n_logged);
     free(token_store);
-#endif
-
     free(prompt_tokens);
 }
 
@@ -1325,19 +1304,15 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
     int token;
     int pos = 0;
 
-#ifdef ENABLE_PROFILING
     double turn_start_us = 0.0;
     double first_token_us = 0.0;
     int turn_output_tokens = 0;
-#endif
 
     while (pos < steps) {
         if (user_turn) {
-#ifdef ENABLE_PROFILING
             if (turn_output_tokens > 1) {
                 g_model_metrics.decode_us += (time_in_us() - first_token_us);
             }
-#endif
             if (pos == 0) {
                 if (cli_system_prompt == NULL) {
                     read_stdin("Enter system prompt (optional): ", system_prompt, sizeof(system_prompt));
@@ -1357,16 +1332,14 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
                 char user_template[] = "[INST] %s [/INST]";
                 sprintf(rendered_prompt, user_template, user_prompt);
             }
-#ifdef ENABLE_PROFILING
             turn_start_us = time_in_us();
             turn_output_tokens = 0;
-#endif
+
             StepTimer st_enc = step_begin();
             encode(tokenizer, rendered_prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
             step_end(STEP_ENCODE, st_enc);
-#ifdef ENABLE_PROFILING
             g_model_metrics.prompt_tokens += num_prompt_tokens;
-#endif
+
             user_idx = 0;
             user_turn = 0;
             printf("Assistant: ");
@@ -1389,7 +1362,6 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
         pos++;
 
         if (user_idx >= num_prompt_tokens && next != 2) {
-#ifdef ENABLE_PROFILING
             if (turn_output_tokens == 0) {
                 first_token_us = time_in_us();
                 if (g_model_metrics.output_tokens == 0) {
@@ -1398,7 +1370,7 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
             }
             turn_output_tokens++;
             g_model_metrics.output_tokens++;
-#endif
+
             st = step_begin();
             char* piece = decode(tokenizer, token, next);
             step_end(STEP_DECODE, st);
@@ -1407,7 +1379,6 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
         }
         if (next == 2) { printf("\n"); }
     }
-#ifdef ENABLE_PROFILING
     double chat_end_us = time_in_us();
     if (turn_output_tokens > 1) {
         g_model_metrics.decode_us += (chat_end_us - first_token_us);
@@ -1415,7 +1386,6 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
     if (turn_start_us > 0.0) {
         g_model_metrics.total_us = chat_end_us - turn_start_us;
     }
-#endif
     printf("\n");
     free(prompt_tokens);
 }
@@ -1436,9 +1406,7 @@ void error_usage() {
     fprintf(stderr, "  -z <string> optional path to custom tokenizer\n");
     fprintf(stderr, "  -m <string> mode: generate|chat, default: generate\n");
     fprintf(stderr, "  -y <string> (optional) system prompt in chat mode\n");
-    fprintf(stderr, "  -l <string> profile log file path (when ENABLE_PROFILING), default: profile_q80.log\n");
-    fprintf(stderr, "  -o <string> logits output file path (when ENABLE_LOGITS_DUMP), default: logits_q80.bin\n");
-    fprintf(stderr, "  -r <string> reference tokens file for teacher-forced logits dump (when ENABLE_LOGITS_DUMP)\n");
+    fprintf(stderr, "  -l <string> profile log file path, default: profile_q80.log\n");
     exit(EXIT_FAILURE);
 }
 
@@ -1455,8 +1423,6 @@ int main(int argc, char *argv[]) {
     char *mode = "generate";
     char *system_prompt = NULL;
     char *profile_log_path = "profile_q80.log";
-    char *logits_out_path = "logits_q80.bin";
-    char *ref_tokens_path = NULL;
 
     // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
@@ -1473,8 +1439,6 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 'm') { mode = argv[i + 1]; }
         else if (argv[i][1] == 'y') { system_prompt = argv[i + 1]; }
         else if (argv[i][1] == 'l') { profile_log_path = argv[i + 1]; }
-        else if (argv[i][1] == 'o') { logits_out_path = argv[i + 1]; }
-        else if (argv[i][1] == 'r') { ref_tokens_path = argv[i + 1]; }
         else { error_usage(); }
     }
 
@@ -1484,24 +1448,33 @@ int main(int argc, char *argv[]) {
     if (topp < 0.0 || 1.0 < topp) topp = 0.9;
     if (steps < 0) steps = 0;
 
+    // initialize profiling log file (default: profile_q80.log)
     profile_init(profile_log_path);
 
     // build the Transformer via the model .bin file
     Transformer transformer;
     StepTimer st = step_begin();
     build_transformer(&transformer, checkpoint_path);
+
+    // Uncomment to dump teacher-forced logits for Q8_0 numerical error testing:
+    /*
+    FILE *fp = fopen("logits_q80.bin", "wb");
+    FILE *rtf = fopen("reference_tokens.txt", "r");
+    if (fp && rtf) {
+        int token, pos = 0;
+        while (fscanf(rtf, "%d", &token) == 1) {
+            float *logits = forward(&transformer, token, pos);
+            fwrite(logits, sizeof(float), transformer.config.vocab_size, fp);
+            pos++;
+        }
+        fclose(fp);
+        fclose(rtf);
+        fprintf(stderr, "Wrote Q8_0 logits for %d tokens to logits_q80.bin\n", pos);
+    }
+    */
+
     step_end(STEP_BUILD_TRANSFORMER, st);
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
-
-#ifdef ENABLE_LOGITS_DUMP
-    if (ref_tokens_path != NULL) {
-        dump_logits_from_tokens(&transformer, ref_tokens_path, logits_out_path);
-        free_transformer(&transformer);
-        return 0;
-    }
-#else
-    (void)ref_tokens_path;
-#endif
 
     // build the Tokenizer via the tokenizer .bin file
     Tokenizer tokenizer;
@@ -1518,7 +1491,7 @@ int main(int argc, char *argv[]) {
     // run!
     st = step_begin();
     if (strcmp(mode, "generate") == 0) {
-        generate(&transformer, &tokenizer, &sampler, prompt, steps, logits_out_path);
+        generate(&transformer, &tokenizer, &sampler, prompt, steps);
         step_end(STEP_GENERATE_OR_CHAT, st);
     } else if (strcmp(mode, "chat") == 0) {
         chat(&transformer, &tokenizer, &sampler, prompt, system_prompt, steps);
@@ -1542,6 +1515,7 @@ int main(int argc, char *argv[]) {
     free_transformer(&transformer);
     step_end(STEP_FREE_TRANSFORMER, st);
 
+    // write summary report and close profile log
     profile_close();
     return 0;
 }
