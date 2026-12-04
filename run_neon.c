@@ -1395,9 +1395,9 @@ int main(int argc, char *argv[]) {
     StepTimer st = step_begin();
     build_transformer(&transformer, checkpoint_path);
 	FILE *fp = fopen("logits_neon.bin", "wb");
-	FILE *rtf = fopen("reference_tokens.txt","r");
+	FILE *rtf = fopen("reference_tokens.txt", "r");
 	int token, pos =0;
-	while (fscanf(rtf, "&d", &token) == 1){
+	while (fscanf(rtf, "%d", &token) == 1){
 		float *logits = forward(&transformer, token, pos);
 		fwrite(logits, sizeof(float), transformer.config.vocab_size, fp);
 		pos++;
