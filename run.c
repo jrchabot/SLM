@@ -1084,6 +1084,7 @@ int sample(Sampler* sampler, float* logits) {
 // generation loop
 
 void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *prompt, int steps) {
+    FILE *fp = fopen("logits.bin", "wb");
     char *empty_prompt = "";
     if (prompt == NULL) { prompt = empty_prompt; }
 
@@ -1105,14 +1106,17 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int output_tokens = 0;
     int next;        // will store the next token in the sequence
     int token = prompt_tokens[0]; // kick off with the first token in the prompt
+    int* token_store = (int*)malloc(steps * sizeof(int));
     int pos = 0;     // position in the sequence
     while (pos < steps) {
-
+        token_store[pos] = token;
+        //printf("%d",token);
         // forward the transformer to get logits for the next token
         st = step_begin();
         float* logits = forward(transformer, token, pos);
         step_end(STEP_FORWARD, st);
-
+        fwrite(logits, sizeof(float), transformer->config.vocab_size, fp);
+        
         // advance the state machine
         if (pos < num_prompt_tokens - 1) {
             // if we are still processing the input prompt, force the next prompt token
@@ -1140,6 +1144,7 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         fflush(stdout);
         token = next;
     }
+    fclose(fp);
     printf("\n");
 
     double infer_end_us = time_in_us();
@@ -1158,8 +1163,16 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     } else if (output_tokens == 1) {
         fprintf(stderr, "TTFT: %.3f ms\n", g_model_metrics.ttft_us / 1000.0);
     }
-
+    if (g_profile_fp) {
+    fprintf(g_profile_fp, "=== GENERATED TOKEN IDS (%d) ===\n", steps);
+    for (int i = 0; i < steps; i++) {
+        fprintf(g_profile_fp, "%d%s", token_store[i], (i + 1 < steps) ? " " : "\n");
+        }
+    fprintf(g_profile_fp, "\n");
+    }   
+    free(token_store);
     free(prompt_tokens);
+    
 }
 
 void read_stdin(const char* guide, char* buffer, size_t bufsize) {
