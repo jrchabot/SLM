@@ -1128,7 +1128,6 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int pos = 0;     // position in the sequence
     while (pos < steps) {
         token_store[pos] = token;
-        //printf("%d",token);
         // forward the transformer to get logits for the next token
         st = step_begin();
         float* logits = forward(transformer, token, pos);
@@ -1394,9 +1393,13 @@ int main(int argc, char *argv[]) {
     Transformer transformer;
     StepTimer st = step_begin();
     build_transformer(&transformer, checkpoint_path);
+	
+	
+	/*//testing error from neon mathmul
 	FILE *fp = fopen("logits_neon.bin", "wb");
 	FILE *rtf = fopen("reference_tokens.txt", "r");
 	int token, pos =0;
+	
 	while (fscanf(rtf, "%d", &token) == 1){
 		float *logits = forward(&transformer, token, pos);
 		fwrite(logits, sizeof(float), transformer.config.vocab_size, fp);
@@ -1404,7 +1407,9 @@ int main(int argc, char *argv[]) {
 	}
 	fclose(fp);
 	fclose(rtf);
-
+	*/
+	
+	
     step_end(STEP_BUILD_TRANSFORMER, st);
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
 
