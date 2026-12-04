@@ -22,7 +22,9 @@
 #ifdef _OPENMP
     #include <omp.h>
 #endif
-
+#if defined(__ARM_NEON)
+    #include <arm_neon.h>
+#endif
 
 // ----------------------------------------------------------------------------
 // Profiling utilities: speed, memory, and LLM generation metrics (summary only)
@@ -510,6 +512,25 @@ void rmsnorm(float* o, float* x, float* weight, int size) {
     }
 }
 
+void rmsnorm_neon(float* o, const float* x, const float* weight, int size) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+    for (int j = 0; j < size; j += 8) {
+        // sum of squares, 2
+        accumulators
+        float32x4_t a = vld1q_f32(x + j), b = vld1q_f32(x + j + 4);
+        s0 = vfmaq_f32(s0, a, a);
+        s1 = vfmaq_f32(s1, b, b);
+    }
+    float ss = vaddvq_f32(vaddq_f32(s0, s1)) / size + 1e-5f;
+    ss = 1.0f / __builtin_sqrtf(ss);
+    // = sqrtf
+    for (int j = 0; j < size; j += 4) {
+        // normalize and scale
+        float32x4_t v = vmulq_n_f32(vld1q_f32(x + j), ss);
+        vst1q_f32(o + j, vmulq_f32(vld1q_f32(weight + j), v));
+    }
+}
+
 void softmax(float* x, int size) {
     // find max value (for numerical stability)
     float max_val = x[0];
@@ -530,10 +551,27 @@ void softmax(float* x, int size) {
     }
 }
 
-#if defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
-void matmul(float* xout, float* x, float* w, int n,int d) {
+
+void softmax_neon(float* x, int size) {
+    int i = 0;
+    float32x4_t m = vdupq_n_f32(x[0]);
+    for (; i + 4 <= size; i += 4) m = vmaxq_f32(m, vld1q_f32(x + i));
+    float max_val = vmaxvq_f32(m); // max of the 4 lanes
+    for (; i < size; i++) if (x[i] > max_val) max_val = x[i];//    tail
+    float sum = 0.0f;
+    for (i = 0; i < size; i++) { // no NEON exp instruction: scalar
+        x[i] = __builtin_expf(x[i] - max_val); // = expf
+        sum += x[i];
+    }
+    float inv = 1.0f / sum; // one divide, then multiplies
+    float32x4_t vinv = vdupq_n_f32(inv);
+    for (i = 0; i + 4 <= size; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+    for (; i < size; i++) x[i] *= inv;
+}
+
+
+
+void matmul_neon(float* xout, float* x, float* w, int n,int d) {
     for (int i = 0; i < d; i++) {
         const float* row = w + (long)i * n;
         float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
