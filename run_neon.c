@@ -533,7 +533,7 @@ void softmax(float* x, int size) {
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
-void matmul(float* xout, c float* x, cfloat* w, int n,int d) {
+void matmul(float* xout, float* x, float* w, int n,int d) {
     for (int i = 0; i < d; i++) {
         const float* row = w + (long)i * n;
         float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
@@ -1103,7 +1103,6 @@ int sample(Sampler* sampler, float* logits) {
 // generation loop
 
 void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *prompt, int steps) {
-    FILE *fp = fopen("logits.bin", "wb");
     char *empty_prompt = "";
     if (prompt == NULL) { prompt = empty_prompt; }
 
@@ -1134,7 +1133,6 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         st = step_begin();
         float* logits = forward(transformer, token, pos);
         step_end(STEP_FORWARD, st);
-        fwrite(logits, sizeof(float), transformer->config.vocab_size, fp);
         
         // advance the state machine
         if (pos < num_prompt_tokens - 1) {
@@ -1163,7 +1161,6 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         fflush(stdout);
         token = next;
     }
-    fclose(fp);
     printf("\n");
 
     double infer_end_us = time_in_us();
@@ -1351,7 +1348,7 @@ void error_usage() {
 }
 
 int main(int argc, char *argv[]) {
-
+	
     // default parameters
     char *checkpoint_path = NULL;  // e.g. out/model.bin
     char *tokenizer_path = "tokenizer.bin";
@@ -1397,6 +1394,17 @@ int main(int argc, char *argv[]) {
     Transformer transformer;
     StepTimer st = step_begin();
     build_transformer(&transformer, checkpoint_path);
+	FILE *fp = fopen("logits_neon.bin", "wb");
+	FILE *rtf = fopen("reference_tokens.txt","r");
+	int token, pos =0;
+	while (fscanf(rtf, "&d", &token) == 1){
+		float *logits = forward(&transformer, token, pos);
+		fwrite(logits, sizeof(float), transformer.config.vocab_size, fp);
+		pos++;
+	}
+	fclose(fp);
+	fclose(rtf);
+
     step_end(STEP_BUILD_TRANSFORMER, st);
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
 
