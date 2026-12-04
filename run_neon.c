@@ -497,7 +497,7 @@ void free_transformer(Transformer* t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float* o, float* x, float* weight, int size) {
+/*void rmsnorm(float* o, float* x, float* weight, int size) {
     // calculate sum of squares
     float ss = 0.0f;
     for (int j = 0; j < size; j++) {
@@ -511,12 +511,11 @@ void rmsnorm(float* o, float* x, float* weight, int size) {
         o[j] = weight[j] * (ss * x[j]);
     }
 }
-
-void rmsnorm_neon(float* o, const float* x, const float* weight, int size) {
+*/
+void rmsnorm(float* o, const float* x, const float* weight, int size) {
     float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
     for (int j = 0; j < size; j += 8) {
-        // sum of squares, 2
-        accumulators
+        // sum of squares, 2 accumulators
         float32x4_t a = vld1q_f32(x + j), b = vld1q_f32(x + j + 4);
         s0 = vfmaq_f32(s0, a, a);
         s1 = vfmaq_f32(s1, b, b);
@@ -531,7 +530,7 @@ void rmsnorm_neon(float* o, const float* x, const float* weight, int size) {
     }
 }
 
-void softmax(float* x, int size) {
+/*void softmax(float* x, int size) {
     // find max value (for numerical stability)
     float max_val = x[0];
     for (int i = 1; i < size; i++) {
@@ -550,9 +549,9 @@ void softmax(float* x, int size) {
         x[i] /= sum;
     }
 }
+*/
 
-
-void softmax_neon(float* x, int size) {
+void softmax(float* x, int size) {
     int i = 0;
     float32x4_t m = vdupq_n_f32(x[0]);
     for (; i + 4 <= size; i += 4) m = vmaxq_f32(m, vld1q_f32(x + i));
@@ -571,7 +570,7 @@ void softmax_neon(float* x, int size) {
 
 
 
-void matmul_neon(float* xout, float* x, float* w, int n,int d) {
+void matmul(float* xout, float* x, float* w, int n,int d) {
     for (int i = 0; i < d; i++) {
         const float* row = w + (long)i * n;
         float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
@@ -586,8 +585,8 @@ void matmul_neon(float* xout, float* x, float* w, int n,int d) {
         xout[i] = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
         }
 }
-/*
-void matmul(float* xout, float* x, float* w, int n, int d) {
+
+/*void matmul(float* xout, float* x, float* w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
     // by far the most amount of time is spent inside this little function
     int i;
@@ -1433,8 +1432,8 @@ int main(int argc, char *argv[]) {
     build_transformer(&transformer, checkpoint_path);
 	
 	
-	/*//testing error from neon mathmul
-	FILE *fp = fopen("logits_neon.bin", "wb");
+	//testing error from neon mathmul
+	/*FILE *fp = fopen("logits_neon.bin", "wb");
 	FILE *rtf = fopen("reference_tokens.txt", "r");
 	int token, pos =0;
 	
