@@ -1461,8 +1461,8 @@ int main(int argc, char *argv[]) {
     build_transformer(&transformer, checkpoint_path);
 
     // Uncomment to dump teacher-forced logits for Q8_0 numerical error testing:
-    
-    /*FILE *fp = fopen("logits_q80.bin", "wb");
+    /*
+    FILE *fp = fopen("logits_q80.bin", "wb");
     FILE *rtf = fopen("reference_tokens_euro.txt", "r");
     if (fp && rtf) {
         int token, pos = 0;
