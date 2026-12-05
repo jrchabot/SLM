@@ -32,9 +32,9 @@ runfast: run.c
 # make sure to also enable multiple threads when running, e.g.:
 # OMP_NUM_THREADS=4 ./run out/model.bin
 .PHONY: runomp
-runomp: run.c
-	$(CC) -Ofast -fopenmp -march=native run.c  -lm  -o run
-	$(CC) -Ofast -fopenmp -march=native runq.c  -lm  -o runq
+runomp: runq.c
+	$(CC) -Ofast -fopenmp -march=native runq.c  -lm  -o runq8
+	$(CC) -Ofast -fopenmp -march=native runq4.c  -lm  -o runq4
 
 .PHONY: win64
 win64:
