@@ -1396,7 +1396,7 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
 
 void error_usage() {
     fprintf(stderr, "Usage:   runq <checkpoint> [options]\n");
-    fprintf(stderr, "Example: runq model_q80.bin -n 256 -i \"Once upon a time\"\n");
+    fprintf(stderr, "Example: runq model_q40.bin -n 256 -i \"Once upon a time\"\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>  temperature in [0,inf], default 1.0\n");
     fprintf(stderr, "  -p <float>  p value in top-p (nucleus) sampling in [0,1] default 0.9\n");
@@ -1422,7 +1422,7 @@ int main(int argc, char *argv[]) {
     unsigned long long rng_seed = 0;
     char *mode = "generate";
     char *system_prompt = NULL;
-    char *profile_log_path = "profile_q80.log";
+    char *profile_log_path = "profile_q40.log";
 
     // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
