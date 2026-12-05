@@ -1,0 +1,11 @@
+command: ./runq8 eurollmq80.bin -z euro_tokenizer.bin -t 0.0 -i "Translate the following source text from Russian into English:\n 
+Доктор Пильман, может быть, вы скажете своим землякам несколько слов по этому поводу?
+ — Что именно их интересует? Имейте в виду, в Хармонте меня тогда не было"
+
+Translate the following source text from Russian into English:\n 
+Доктор Пильман, может быть, вы скажете своим землякам несколько слов по этому поводу? 
+— Что именно их интересует? Имейте в виду, в Хармонте меня тогда не было, и 
+я не могу отвечать на вопросы. 
+English: Doctor Pilman, maybe you can say a few words about this to your countrymen? 
+— What exactly are they interested in? Keep in mind that I was not there in Harrington at that time, and I can’t answer questions.
+</s>
