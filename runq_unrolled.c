@@ -141,7 +141,7 @@ typedef struct {
 } ModelMetrics;
 
 static FILE *g_profile_fp = NULL;
-static const char *g_profile_path = "profile_q80.log";
+static const char *g_profile_path = "profile_euro_unrolled.log";
 static StepStats g_step_stats[STEP_COUNT];
 static ModelMetrics g_model_metrics;
 
@@ -1396,7 +1396,7 @@ int main(int argc, char *argv[]) {
     unsigned long long rng_seed = 0;
     char *mode = "generate";
     char *system_prompt = NULL;
-    char *profile_log_path = "profile_q80.log";
+    char *profile_log_path = "profile_q80_unrolled.log";
 
     // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
@@ -1431,8 +1431,8 @@ int main(int argc, char *argv[]) {
     build_transformer(&transformer, checkpoint_path);
 
     // Uncomment to dump teacher-forced logits for Q8_0 numerical error testing:
-    /*
-    FILE *fp = fopen("logits_q80.bin", "wb");
+    
+    FILE *fp = fopen("logits_q80_unrolled.bin", "wb");
     FILE *rtf = fopen("reference_tokens_euro.txt", "r");
     if (fp && rtf) {
         int token, pos = 0;
@@ -1443,8 +1443,8 @@ int main(int argc, char *argv[]) {
         }
         fclose(fp);
         fclose(rtf);
-        fprintf(stderr, "Wrote Q8_0 logits for %d tokens to logits_q80.bin\n", pos);
-    }*/
+        fprintf(stderr, "Wrote Q8_0 logits for %d tokens to logits_q80_unrolled.bin\n", pos);
+    }
     
     step_end(STEP_BUILD_TRANSFORMER, st);
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;
