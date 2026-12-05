@@ -34,7 +34,7 @@ runfast: run.c
 .PHONY: runomp
 runomp: runq.c
 	$(CC) -Ofast -fopenmp -march=native runq.c  -lm  -o runq8
-	$(CC) -Ofast -fopenmp -march=native runq_unrolled.c  -lm  -o runq
+	$(CC) -Ofast -fopenmp -march=native runq_test.c  -lm  -o runq
 
 .PHONY: win64
 win64:

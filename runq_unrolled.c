@@ -656,20 +656,38 @@ void matmul(float* xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
         for (int j = 0; j <= n - GS; j += GS) {
             int32_t ival = 0;
 #if defined(__ARM_FEATURE_DOTPROD)
-            int32x4_t acc0 = vdupq_n_s32(0);
-            int32x4_t acc1 = vdupq_n_s32(0);
-            int k = 0;
-            for (; k <= GS - 32; k += 32) {
-                acc0 = vdotq_s32(acc0, vld1q_s8(x->q + j + k),      vld1q_s8(w->q + in + j + k));
-                acc1 = vdotq_s32(acc1, vld1q_s8(x->q + j + k + 16), vld1q_s8(w->q + in + j + k + 16));
+            int d4 = d & ~3; // largest multiple of 4 <= d
+    int i;
+    #pragma omp parallel for private(i)
+    for (i = 0; i < d4; i += 4) {
+        float val0 = 0.0f, val1 = 0.0f, val2 = 0.0f, val3 = 0.0f;
+        long in0 = (long)(i + 0) * n;
+        long in1 = (long)(i + 1) * n;
+        long in2 = (long)(i + 2) * n;
+        long in3 = (long)(i + 3) * n;
+
+        for (int j = 0; j <= n - GS; j += GS) {
+            int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+            for (int k = 0; k <= GS - 16; k += 16) {
+                int8x16_t vx = vld1q_s8(x->q + j + k); // load x ONCE for all 4 rows
+                a0 = vdotq_s32(a0, vx, vld1q_s8(w->q + in0 + j + k));
+                a1 = vdotq_s32(a1, vx, vld1q_s8(w->q + in1 + j + k));
+                a2 = vdotq_s32(a2, vx, vld1q_s8(w->q + in2 + j + k));
+                a3 = vdotq_s32(a3, vx, vld1q_s8(w->q + in3 + j + k));
             }
-            for (; k <= GS - 16; k += 16) {
-                acc0 = vdotq_s32(acc0, vld1q_s8(x->q + j + k), vld1q_s8(w->q + in + j + k));
-            }
-            ival = vaddvq_s32(vaddq_s32(acc0, acc1));
-            for (; k < GS; k++) {
-                ival += ((int32_t) x->q[j + k]) * ((int32_t) w->q[in + j + k]);
-            }
+            float xs = x->s[j / GS];
+            val0 += ((float)vaddvq_s32(a0)) * w->s[(in0 + j) / GS] * xs;
+            val1 += ((float)vaddvq_s32(a1)) * w->s[(in1 + j) / GS] * xs;
+            val2 += ((float)vaddvq_s32(a2)) * w->s[(in2 + j) / GS] * xs;
+            val3 += ((float)vaddvq_s32(a3)) * w->s[(in3 + j) / GS] * xs;
+        }
+        xout[i + 0] = val0;
+        xout[i + 1] = val1;
+        xout[i + 2] = val2;
+        xout[i + 3] = val3;
+    }
+    // Tail loop for any leftover rows if d % 4 != 0:
+    // run your existing 1-row loop from i = d4 to i < d
 #elif defined(__ARM_NEON)
             int32x4_t acc = vdupq_n_s32(0);
             int k = 0;
