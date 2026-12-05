@@ -647,14 +647,6 @@ void softmax(float* x, int size) {
 void matmul(float* xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
     // inputs to this function are both int8 quantized in groups of GS
-    int i;
-    #pragma omp parallel for private(i)
-    for (i = 0; i < d; i++) {
-        float val = 0.0f;
-        int in = i * n;
-
-        for (int j = 0; j <= n - GS; j += GS) {
-            int32_t ival = 0;
 #if defined(__ARM_FEATURE_DOTPROD)
             int d4 = d & ~3; // largest multiple of 4 <= d
     int i;
@@ -686,33 +678,10 @@ void matmul(float* xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
         xout[i + 2] = val2;
         xout[i + 3] = val3;
     }
+#endif
     // Tail loop for any leftover rows if d % 4 != 0:
     // run your existing 1-row loop from i = d4 to i < d
-#elif defined(__ARM_NEON)
-            int32x4_t acc = vdupq_n_s32(0);
-            int k = 0;
-            for (; k <= GS - 16; k += 16) {
-                int8x16_t vx = vld1q_s8(x->q + j + k);
-                int8x16_t vw = vld1q_s8(w->q + in + j + k);
-                int16x8_t p0 = vmull_s8(vget_low_s8(vx), vget_low_s8(vw));
-                int16x8_t p1 = vmull_s8(vget_high_s8(vx), vget_high_s8(vw));
-                acc = vpadalq_s16(acc, p0);
-                acc = vpadalq_s16(acc, p1);
-            }
-            ival = vaddvq_s32(acc);
-            for (; k < GS; k++) {
-                ival += ((int32_t) x->q[j + k]) * ((int32_t) w->q[in + j + k]);
-            }
-#else
-            for (int k = 0; k < GS; k++) {
-                ival += ((int32_t) x->q[j + k]) * ((int32_t) w->q[in + j + k]);
-            }
-#endif
-            val += ((float) ival) * w->s[(in + j) / GS] * x->s[j / GS];
-        }
 
-        xout[i] = val;
-    }
 }
 
 float* forward(Transformer* transformer, int token, int pos) {

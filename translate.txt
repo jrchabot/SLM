@@ -4,3 +4,4 @@
 
 ./runq4 eurollmq40.bin -z euro_tokenizer.bin -t 0.0 -s 42 -n 48 -i "Translate the following source text from Russian into English:\n Привет, мир, какая чудесная погода"
 
+./runq eurollmq80.bin -z euro_tokenizer.bin -t 0.0 -s 42 -n 48 -i "Translate the following source text from Russian into English:\n Привет, мир, какая чудесная погода"
