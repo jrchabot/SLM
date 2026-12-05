@@ -504,10 +504,10 @@ QuantizedTensor *init_quantized_tensors(void **ptr, int n, int size_each) {
     for(int i=0; i<n; i++) {
         /* map quantized int8 values */
         res[i].q = (int8_t*)p;
-        p = (int8_t*)p + size_each;
+        p = (int8_t*)p + size_each / 2;
         /* map scale factors */
         res[i].s = (float*)p;
-        p = (float*)p + size_each / 2 / GS;
+        p = (float*)p + size_each / GS;
     }
     *ptr = p; // advance ptr to current position
     return res;
